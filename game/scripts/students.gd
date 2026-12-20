@@ -244,7 +244,7 @@ func _place(actor: String, id: String, target: String, token: int) -> String:
 	var pupil = actors[actor]
 	var point := _action_position(target, id, "place")
 	var size: Vector3 = _world.items[id]["size"]
-	await _reach(actor, point, token, size)
+	await _reach(actor, point, token, size, Basis.IDENTITY, true)
 	if not _current(actor, token):
 		return ""
 	point = _action_position(target, id, "place")
@@ -254,7 +254,7 @@ func _place(actor: String, id: String, target: String, token: int) -> String:
 		return "I can't put it there."
 	var item: Dictionary = _world.items[id]
 	var model: Node3D = item["node"]
-	_placements[actor] = {"from": model.global_position, "to": point, "elapsed": 0.0}
+	_placements[actor] = {"from": model.global_transform, "to": point, "elapsed": 0.0}
 	await _pause(actor, token, PLACE_SECONDS + 0.050)
 	if not _current(actor, token):
 		return ""
@@ -350,14 +350,14 @@ func _chair_exit_occupied(actor: String) -> bool:
 
 func _reach(
 	actor: String, point: Vector3, token: int,
-	size: Vector3 = Vector3.ONE * 0.10, object_basis: Basis = Basis.IDENTITY
+	size: Vector3 = Vector3.ONE * 0.10, object_basis: Basis = Basis.IDENTITY, placing: bool = false
 ) -> void:
 	if not point.is_finite():
 		return
 	var pupil = actors[actor]
 	pupil.face_point(point)
 	pupil.look_at_point(point + Vector3.UP * size.y * 0.45)
-	pupil.set_reach_contact(point + Vector3.UP * size.y * 0.53, size, object_basis)
+	pupil.set_reach_contact(point + Vector3.UP * size.y * 0.53, size, object_basis, placing)
 	pupil.set_reaching(true, point.y)
 	await _pause(actor, token, 0.38)
 	var elapsed: float = 0.0
@@ -832,10 +832,12 @@ func _update_payload(actor: String, id: String, delta: float) -> void:
 		var move: Dictionary = _placements[actor]
 		move["elapsed"] = float(move["elapsed"]) + delta
 		var t := smoothstep(0.0, PLACE_SECONDS, float(move["elapsed"]))
-		var start: Vector3 = move["from"]
+		var start: Transform3D = move["from"]
 		var end: Vector3 = move["to"]
-		var local_rotation := model.quaternion.slerp(Quaternion.IDENTITY, 1.0 - exp(-10.0 * delta))
-		var settle := Transform3D(Basis(local_rotation), start.lerp(end, t) + Vector3.UP * sin(t * PI) * 0.12)
+		var turn := smoothstep(0.52, 1.0, t)
+		var orientation := start.basis.orthonormalized().slerp(Basis.IDENTITY, turn)
+		var arc := 0.12 if drop_table.is_empty() else 0.023
+		var settle := Transform3D(orientation, start.origin.lerp(end, t) + Vector3.UP * sin(t * PI) * arc)
 		settle.origin.y += _worktop_lift(settle, size, drop_table, 0.0)
 		model.global_transform = settle
 	else:

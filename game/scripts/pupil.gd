@@ -41,6 +41,7 @@ var _reach_height: float = 0.85
 var _reach_contact := Vector3.INF
 var _reach_size := Vector3.ONE * 0.10
 var _reach_basis := Basis.IDENTITY
+var _setting_down: bool = false
 var _carried_contact := Vector3.INF
 var _carried_size := Vector3.ONE * 0.10
 var _carried_basis := Basis.IDENTITY
@@ -158,10 +159,11 @@ func set_reaching(active: bool, height: float = 0.85) -> void:
 	_reach_height = height
 
 
-func set_reach_contact(point: Vector3, size: Vector3, object_basis: Basis) -> void:
+func set_reach_contact(point: Vector3, size: Vector3, object_basis: Basis, placing: bool = false) -> void:
 	_reach_contact = point
 	_reach_size = size
 	_reach_basis = object_basis
+	_setting_down = placing
 
 
 func set_payload_frame(size: Vector3, heading: float, fresh: bool) -> void:
@@ -332,9 +334,14 @@ func _animate(delta: float) -> void:
 	var local_seat_shift := global_basis.inverse() * _seat_offset * slide
 	_body_shape.position = Vector3(0, 0.65, 0) + local_seat_shift
 	var standing_bob := maxf(bob, 0.0) - _stride * 0.022
+	var high_surface := smoothstep(0.52, 0.75, _reach_height - global_position.y)
+	var large_load := smoothstep(0.20, 0.38, maxf(_reach_size.x, _reach_size.z))
+	var upright_reach := high_surface * large_load
 	var advance: float = 0.0
 	if _reach_contact.is_finite() and _reach > 0.001:
-		advance = clampf((to_local(_reach_contact).z - 0.42) * 0.66, 0.0, 0.132) * _reach
+		var extension := to_local(_reach_contact).z
+		var forward_scale := lerpf(1.0, 0.52 if _setting_down else 0.80, upright_reach)
+		advance = clampf((extension - 0.42) * 0.66, 0.0, 0.132) * _reach * forward_scale
 	var lean_shift := Vector3(0, -advance * 0.21, advance)
 	_model.position = _model_rest + local_seat_shift + lean_shift + Vector3(0, standing_bob - seat_blend * 0.085 - crouch * 0.27, 0)
 	var seated_sway := sin(_time * 1.07) * seat_blend * 0.029
@@ -342,6 +349,7 @@ func _animate(delta: float) -> void:
 	if _reach_contact.is_finite() and _reach > 0.001:
 		var extension := to_local(_reach_contact).z
 		reach_lean += clampf((extension - 0.28) * 0.94, 0.0, 0.27)
+	reach_lean = lerpf(reach_lean, 0.10 if _setting_down else 0.23, upright_reach)
 	var torso_pitch := 0.061 * _stride + _reach * reach_lean + crouch * 0.53 + seat_transition * 0.31
 	var torso_turn := clampf(_turn_speed * 0.028, -0.15, 0.15)
 	_joint("Body", Vector3(torso_pitch, sin(_gait) * _stride * 0.07 + torso_turn, sin(_time * 1.58) * 0.022 + seated_sway))
@@ -368,7 +376,8 @@ func _animate(delta: float) -> void:
 	if delta > 0.0:
 		pose_updated.emit(delta)
 	_fit_hands(1.0 if has_payload else smoothstep(0.10, 0.86, _reach))
-	_aim_head(delta)
+	var chin_guard := large_load if has_payload else upright_reach * _reach
+	_aim_head(delta, chin_guard)
 	_animate_face(delta)
 
 
@@ -379,7 +388,7 @@ func _joint(tag: String, offset: Vector3) -> void:
 		node.rotation = rest + offset
 
 
-func _aim_head(delta: float) -> void:
+func _aim_head(delta: float, upright_reach: float) -> void:
 	var head := _pivots.get("Head") as Node3D
 	if head == null:
 		return
@@ -390,8 +399,10 @@ func _aim_head(delta: float) -> void:
 		var direction := parent.global_basis.inverse() * (_focus - (head.global_position + Vector3.UP * 0.13))
 		var horizontal := Vector2(direction.x, direction.z).length()
 		if horizontal > 0.035:
-			wanted.x = rest.x - clampf(atan2(direction.y, horizontal), -0.42, 0.44)
-			wanted.y = rest.y + clampf(atan2(direction.x, direction.z), -0.88, 0.88)
+			var last_pitch := lerpf(0.44, 0.14 if _setting_down else 0.20, upright_reach)
+			wanted.x = rest.x - clampf(atan2(direction.y, horizontal), -last_pitch, 0.44)
+			var yaw_limit := lerpf(0.88, 0.47, upright_reach)
+			wanted.y = rest.y + clampf(atan2(direction.x, direction.z), -yaw_limit, yaw_limit)
 	if _speaking:
 		wanted.x += sin(_time * 9.0) * 0.038 + sin(_time * 3.3) * 0.02
 	head.rotation = head.rotation.lerp(wanted, 1.0 - exp(-10.0 * delta))

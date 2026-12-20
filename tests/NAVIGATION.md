@@ -11,6 +11,8 @@ The test uses the game's classroom and character models. It checks delivery from
 
 The tabletop check measures the lowest part of the rotated box over each physical table footprint. It counts samples separately during pickup from a classroom desk, approach to the teacher's desk, and placement. Each phase must have samples, and the box may not sink more than 8 mm below the tabletop.
 
+The head clearance check samples the actual head mesh once and checks it against the rotated box throughout pickup, carry, and placement. It includes frames before Leo claims the box and after he releases it. The check allows up to 4 mm of penetration for sampling tolerance.
+
 Run the same route at several simulated frame rates after changing movement or object handling. At 30 frames per second, the engine can take two 60 Hz physics steps per rendered frame. The carried item must follow both steps.
 
 ```powershell

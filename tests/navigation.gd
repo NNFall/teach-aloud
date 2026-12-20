@@ -8,6 +8,9 @@ const PICKUP_SETTLE_TIME := 0.30
 const MIN_WALK_SPEED := 0.35
 const MIN_TURN_SPEED := 0.60
 const TABLE_PENETRATION_TOLERANCE := 0.008
+const HEAD_SAMPLE_CELL := 0.018
+const HEAD_REVIEW_RANGE := 0.080
+const HEAD_PENETRATION_TOLERANCE := 0.004
 const BOX_FACES := [
 	[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1],
 	[2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3],
@@ -21,6 +24,10 @@ var _carry_frames := {"pickup": 0, "walk": 0, "turn": 0, "place": 0}
 var _carry_clearance := {"walk": INF, "turn": INF}
 var _table_frames := {"pickup": 0, "approach": 0, "place": 0}
 var _table_clearance := {"pickup": INF, "approach": INF, "place": INF}
+var _head_points := PackedVector3Array()
+var _head_bounds := AABB()
+var _head_frames := {"pickup": 0, "carry": 0, "place": 0}
+var _head_clearance := {"pickup": HEAD_REVIEW_RANGE, "carry": HEAD_REVIEW_RANGE, "place": HEAD_REVIEW_RANGE}
 
 
 func _initialize() -> void:
@@ -49,6 +56,10 @@ func _test() -> void:
 			if actor.find_child(pivot, true, false) == null:
 				_bad("missing imported pivot %s" % pivot)
 				return
+	var head := manager.actors["leo"].find_child("Head", true, false) as Node3D
+	if not _prepare_head_samples(head):
+		_bad("missing real Leo head geometry for placement checks")
+		return
 
 	var red_before: Vector3 = world.target_position("red_box")
 	if not await _box_on_teacher_desk("default placement", "desk_1"):
@@ -65,6 +76,8 @@ func _test() -> void:
 	if not _verify_carry_clearance():
 		return
 	if not _verify_table_clearance():
+		return
+	if not _verify_head_clearance():
 		return
 
 	for corner: String in ["corner_1", "corner_2"]:
@@ -146,6 +159,7 @@ func _box_on_teacher_desk(label: String, source: String) -> bool:
 	var destination: Vector3 = world.place_position("teacher_desk", "blue_box")
 	var leo: Node3D = manager.actors["leo"]
 	var chest := leo.find_child("Body", true, false) as Node3D
+	var head := leo.find_child("Head", true, false) as Node3D
 	if chest == null:
 		_bad("missing Leo torso for the carry clearance check")
 		return false
@@ -177,7 +191,9 @@ func _box_on_teacher_desk(label: String, source: String) -> bool:
 		var gap := point.distance_to(at)
 		traveled += gap
 		max_step = maxf(max_step, gap)
-		if world.held_by("leo") == "blue_box":
+		var holding: bool = world.held_by("leo") == "blue_box"
+		var placing: bool = manager._placements.has("leo")
+		if holding:
 			carried = true
 			hold_time += step_time
 			var turn_speed := absf(angle_difference(yaw, leo.rotation.y)) / step_time
@@ -185,8 +201,12 @@ func _box_on_teacher_desk(label: String, source: String) -> bool:
 			var pose := box.global_transform
 			if hold_time < PICKUP_SETTLE_TIME:
 				_sample_table("pickup", pose, box_bounds, source_table)
-			var table_phase := "place" if manager._placements.has("leo") else "approach"
+			var table_phase := "place" if placing else "approach"
 			_sample_table(table_phase, pose, box_bounds, teacher_table)
+		var head_phase := "pickup"
+		if carried and hold_time >= PICKUP_SETTLE_TIME:
+			head_phase = "place" if not holding or placing or leo._reach_target > 0.0 else "carry"
+		_sample_head(head_phase, head.global_transform, box.global_transform, box_bounds)
 		at = point
 		yaw = leo.rotation.y
 		if not outcomes.is_empty():
@@ -281,6 +301,64 @@ func _verify_table_clearance() -> bool:
 			return false
 		if _table_clearance[phase] < -TABLE_PENETRATION_TOLERANCE:
 			_bad("blue box penetrated the tabletop by more than %.3f m during %s" % [TABLE_PENETRATION_TOLERANCE, phase])
+			return false
+	return true
+
+
+func _prepare_head_samples(head: Node3D) -> bool:
+	if head == null:
+		return false
+	var to_head := head.global_transform.affine_inverse()
+	var occupied := {}
+	# Cache real shell vertices once. The eye and mouth controls are children of the shell, so their motion is not sampled.
+	for child: Node in head.get_children():
+		var part := child as MeshInstance3D
+		if part == null or part.mesh == null:
+			continue
+		var into_head := to_head * part.global_transform
+		for surface in part.mesh.get_surface_count():
+			var vertices: PackedVector3Array = part.mesh.surface_get_arrays(surface)[Mesh.ARRAY_VERTEX]
+			for vertex: Vector3 in vertices:
+				var point := into_head * vertex
+				if point.y < 0.020:
+					continue # Neck below the visible face.
+				var cell := Vector3i((point / HEAD_SAMPLE_CELL).floor())
+				if occupied.has(cell):
+					continue
+				occupied[cell] = true
+				_head_bounds = AABB(point, Vector3.ZERO) if _head_points.is_empty() else _head_bounds.expand(point)
+				_head_points.append(point)
+	return _head_points.size() >= 30
+
+
+func _sample_head(phase: String, head_pose: Transform3D, box_pose: Transform3D, box_bounds: AABB) -> void:
+	_head_frames[phase] += 1
+	var head_to_box := box_pose.affine_inverse() * head_pose
+	if not box_bounds.grow(HEAD_REVIEW_RANGE).intersects(head_to_box * _head_bounds):
+		return
+	var half_size := box_bounds.size * 0.5
+	var center := box_bounds.get_center()
+	var nearest: float = _head_clearance[phase]
+	for point: Vector3 in _head_points:
+		var gap := (head_to_box * point - center).abs() - half_size
+		var farthest_axis := maxf(gap.x, maxf(gap.y, gap.z))
+		# Inside points are negative by their depth to the nearest box face.
+		var distance := farthest_axis if farthest_axis <= 0.0 else gap.max(Vector3.ZERO).length()
+		nearest = minf(nearest, distance)
+	_head_clearance[phase] = nearest
+
+
+func _verify_head_clearance() -> bool:
+	print("head clearance within 80 mm of box (%d shell samples): pickup %.3f m (%d frames); carry %.3f m (%d frames); place %.3f m (%d frames)" % [
+		_head_points.size(), _head_clearance["pickup"], _head_frames["pickup"], _head_clearance["carry"], _head_frames["carry"],
+		_head_clearance["place"], _head_frames["place"],
+	])
+	for phase: String in _head_frames:
+		if _head_frames[phase] < 2:
+			_bad("face clearance sampling missed %s" % phase)
+			return false
+		if _head_clearance[phase] < -HEAD_PENETRATION_TOLERANCE:
+			_bad("Leo's head penetrated the blue box by more than %.3f m during %s" % [HEAD_PENETRATION_TOLERANCE, phase])
 			return false
 	return true
 
