@@ -93,6 +93,19 @@ func run() -> void:
 		return
 	scene._in_focus = true
 	var hud: Node = scene.ui
+	check(is_equal_approx(float(scene._options["speed"]), 1.0), "new settings use normal speech speed")
+	check(is_equal_approx(hud._speed_slider.min_value, 0.25) and is_equal_approx(hud._speed_slider.max_value, 1.5), "speech speed control covers the supported range")
+	hud.set_options({"speed": 0.95})
+	check(is_equal_approx(hud._speed_slider.value, 0.95) and hud._speed_value.text == "0,95×", "an existing 0.95 speed remains available")
+	hud.set_options(scene._options)
+	await process_frame
+	check(hud._status_label.text == "Жду реплику", "idle status does not imply microphone recording")
+	check(hud._student_label.text.contains("Лео") and hud._student_label.text.contains("Tab"), "selection identifies the next student and the switch key")
+	scene.interaction.hit = {"id": "max", "position": scene.player.camera.global_position + Vector3.FORWARD}
+	scene._shortcut(KEY_E)
+	check(scene.session.active_student == "max", "E explicitly selects the pupil in reach")
+	scene._shortcut(KEY_TAB)
+	check(scene.session.active_student == "leo", "Tab switches the next pupil")
 	await press(KEY_P)
 	await press(KEY_Q)
 	check(hud.has_speech_text() and hud._speech_label.text.ends_with("?"), "demo displays the question without audio")
@@ -121,6 +134,9 @@ func run() -> void:
 	check(hud.is_editing(), "Enter opens the regular text dialog")
 	hud._text_input.text_submitted.emit("Max, take the blue box.")
 	check(voice.endpoints == ["/turn"], "text dialog submits a turn")
+	check(await wait_until(func() -> bool: return hud._status_label.text == "ИИ думает…"), "pending model response is identified as thinking")
+	await press(KEY_TAB)
+	check(lesson.active_student == "leo", "Tab selects Leo while Max's request is in flight")
 	voice.complete({"actor": "max", "speech": "I've got the blue box.", "actions": [
 		{"verb": "take", "object": "blue_box", "target": ""},
 	]})
@@ -132,11 +148,15 @@ func run() -> void:
 	var original: AudioStream = voice._speech_player.stream
 	await process_frame
 	await process_frame
-	check(hud._actor_label.text == "Макс · говорит", "status shows the live speaker")
+	check(hud._status_label.text == "Ученик говорит" and hud._speaker_label.text == "Сейчас говорит: Макс", "live playback identifies its actual speaker separately from the status")
+	check(lesson.active_student == "leo" and hud._student_label.text.contains("Лео"), "Max's answer leaves Leo selected for the next turn")
 	check(await wait_until(func() -> bool: return voice.last_spoken_actor() == "max"), "Max's line reaches the end of playback")
 
 	await press(KEY_TAB)
+	check(lesson.active_student == "max", "Tab switches the next addressee to Max")
+	await press(KEY_TAB)
 	check(lesson.active_student == "leo", "Tab switches away from the speaker")
+	check(hud._student_label.text.contains("Лео"), "selection shows Leo for the next turn")
 	await press(KEY_K)
 	check(hud.has_speech_text() and hud._speech_name.text == "МАКС", "K reveals the global last reply with the speaker's name")
 	await press(KEY_K)
@@ -145,10 +165,10 @@ func run() -> void:
 	var attempt_count: int = lesson.lesson_attempts().size()
 	await press(KEY_J)
 	check(voice._speech_player.stream == original and voice._speech_player.playing and voice._playing_actor == "max", "J plays Max's original audio after Tab")
-	check(hud._actor_label.text == "Макс · повтор", "replay credits Max while Leo is selected")
+	check(hud._status_label.text == "Повтор записи" and hud._speaker_label.text == "Повтор: Макс", "replay credits Max while Leo is selected")
+	check(lesson.active_student == "leo" and hud._student_label.text.contains("Лео"), "replay does not change the selected student")
 	check(await wait_until(func() -> bool: return not voice.playing_speech()), "local replay reaches the end")
-	await process_frame
-	check(hud._actor_label.text == "Лео · слушает", "status returns to Leo when the replay ends")
+	check(await wait_until(func() -> bool: return hud._status_label.text == "Жду реплику" and not hud._speaker_label.visible), "idle status returns when the replay ends")
 	await press(KEY_C)
 	check(scene._cursor_released and hud._listening_panel.visible, "C grants access to the listening buttons")
 	check(root.get_visible_rect().encloses(hud._listening_panel.get_global_rect()), "the listening panel fits the viewport")
@@ -163,8 +183,11 @@ func run() -> void:
 	await press(KEY_C)
 
 	await press(KEY_P)
-	await press(KEY_Q)
+	# Looking at a different pupil must not silently change the addressee of Q.
+	scene.interaction.hit = {"id": "max", "position": scene.player.camera.global_position + Vector3.FORWARD}
+	scene._shortcut(KEY_Q)
 	check(voice.endpoints.back() == "/slide", "Q requests a question about the current slide")
+	check(lesson.active_student == "leo" and str(lesson._slide_request.get("actor")) == "leo", "Q asks the selected pupil even while looking at the other one")
 	voice.complete({"description": "A robot.", "question": "What does this robot do?"})
 	check(voice.endpoints.back() == "/speak" and hud._speech_label.text.is_empty(), "new slide question hides the previously revealed text")
 	voice.complete({"audio": audio})
@@ -185,6 +208,15 @@ func run() -> void:
 	voice.complete({"audio": wav_fixture(voice, false)})
 	check(hud.has_speech_text() and hud._speech_label.text == "I have a question.", "a silent WAV falls back to readable text")
 	check(voice.last_spoken_actor() == "leo", "unheard audio leaves the previous replay intact")
+
+	var ack_start: int = voice.endpoints.size()
+	lesson._respond("max", "Okay.", [{"verb": "place", "object": "blue_box", "target": "teacher_desk"}], "cloud")
+	check(scene.students.is_busy("max") and voice.endpoints.size() == ack_start + 1 and voice.endpoints.back() == "/speak",
+		"acknowledgment is requested when a walk starts")
+	voice.complete({"audio": audio})
+	check(await wait_until(func() -> bool: return not scene.students.is_busy("max") and not voice.playing_speech(), 16.0),
+		"pupil finishes carrying the box after the acknowledgment")
+	check(voice.endpoints.size() == ack_start + 1 and scene.world.held_by("max") == "", "no duplicate after delivery")
 
 	scene._options["voice"] = false
 	var endpoint_count := voice.endpoints.size()

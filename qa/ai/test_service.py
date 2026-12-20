@@ -195,7 +195,7 @@ class TestService(unittest.TestCase):
         status, result = request(self.port, "/slide", {"image": encoded(shape_image())})
         self.assertEqual(status, 200)
         self.assertTrue(result["question"].endswith("?"))
-        self.assertEqual(self.api.calls[0], ("speak", "Which one?", "max", 0.7))
+        self.assertEqual(self.api.calls[0], ("speak", "Which one?", "max", 1.0))
         self.assertEqual(self.api.calls[1][2], shape_image())
 
     def test_invalid_requests_never_reach_openai(self):
@@ -223,7 +223,7 @@ class TestService(unittest.TestCase):
         for _ in range(2):
             status, result = request(self.port, "/turn", payload)
             self.assertEqual(status, 502)
-            self.assertEqual(result, {"ok": False, "error": "Blocked cloud fixture"})
+            self.assertEqual(result, {"ok": False, "error": "Blocked cloud fixture", "blocked": True})
         self.assertEqual(len(self.api.calls), 1)
         health = request(self.port, "/health")[1]
         self.assertEqual(health["cloud_status"], "unavailable")

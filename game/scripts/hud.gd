@@ -3,6 +3,7 @@ extends CanvasLayer
 signal submitted(text: String)
 signal option(key: String, value: Variant)
 signal command(action: String)
+signal practice_dictionary_loaded(path: String)
 
 const PAPER = Color(0.12, 0.22, 0.19, 1.0)
 const MUTED = Color(0.34, 0.42, 0.37, 1.0)
@@ -31,7 +32,12 @@ class MicrophoneGlyph:
 
 var _root: Control
 var _crosshair: Control
-var _actor_label: Label
+var _status_label: Label
+var _top_panel: PanelContainer
+var _student_panel: PanelContainer
+var _student_label: Label
+var _speaker_label: Label
+var _student_markers: Dictionary = {}
 var _connection_label: Label
 var _held_label: Label
 var _slide_label: Label
@@ -66,6 +72,7 @@ var _history_picker: FileDialog
 var _ai_toggle: CheckButton
 var _voice_toggle: CheckButton
 var _subtitles_toggle: CheckButton
+var _feedback_toggle: CheckButton
 var _input_select: OptionButton
 var _output_select: OptionButton
 var _privacy_label: Label
@@ -78,14 +85,17 @@ var _options: Dictionary = {
 	"ai": false,
 	"voice": false,
 	"subtitles": false,
-	"speed": 0.8,
+	"line_feedback": true,
+	"speed": 1.0,
 	"sensitivity": 0.002,
 	"input_device": "Default",
 	"output_device": "Default"
 }
 var _actor: String = "leo"
+var _speaker: String = ""
 var _connected: bool = false
 var _busy: bool = false
+var _thinking: bool = false
 var _speaking: bool = false
 var _replaying: bool = false
 var _recording: bool = false
@@ -105,6 +115,7 @@ var _shortcut_window_active: bool = false
 var _force_shortcuts: bool = false
 var _has_context: bool = false
 var _restore_hints_after_help: bool = false
+var _show_names_until: int = 0
 
 
 func setup() -> void:
@@ -116,7 +127,9 @@ func setup() -> void:
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	add_child(_root)
 	_fill(_root)
+	_build_student_markers()
 	_build_top_bar()
+	_build_student_panel()
 	_build_crosshair()
 	_build_bottom_bar()
 	_build_toast()
@@ -126,6 +139,7 @@ func setup() -> void:
 	_build_menu()
 	_refresh_status()
 	set_slide(false, 0, 0, "")
+	_show_names_until = Time.get_ticks_msec() + 4000
 	_start_hints_period()
 
 
@@ -204,6 +218,7 @@ func _build_top_bar() -> void:
 	center.offset_top = 16
 	center.offset_bottom = 72
 	var panel = _panel(PANEL, 6, 12)
+	_top_panel = panel
 	var status_style = panel.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
 	status_style.content_margin_left = 14
 	panel.add_theme_stylebox_override("panel", status_style)
@@ -213,9 +228,9 @@ func _build_top_bar() -> void:
 	row.add_theme_constant_override("separation", 12)
 	panel.add_child(row)
 
-	_actor_label = _label("Лео · слушает", 15, PAPER)
-	_actor_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	row.add_child(_actor_label)
+	_status_label = _label("Жду реплику", 15, PAPER)
+	_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(_status_label)
 	row.add_child(_separator())
 	_status_dot = StatusDot.new()
 	_status_dot.custom_minimum_size = Vector2(10, 10)
@@ -249,6 +264,153 @@ func _build_top_bar() -> void:
 	icon.offset_bottom = 10
 	_mic_button.button_down.connect(_mic_press)
 	_mic_button.button_up.connect(_mic_release)
+
+
+func _build_student_panel() -> void:
+	_student_panel = _panel(PANEL, 8, 10)
+	_student_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_student_panel)
+	_student_panel.position = Vector2(18, 83)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 2)
+	_student_panel.add_child(box)
+	box.add_child(_label("СЛЕДУЮЩИЙ УЧЕНИК", 10, MUTED))
+	_student_label = _label("Лео  ·  Tab сменить", 14, PAPER)
+	box.add_child(_student_label)
+	_speaker_label = _label("", 13, MINT)
+	_speaker_label.visible = false
+	box.add_child(_speaker_label)
+
+
+func _build_student_markers() -> void:
+	for actor in ["leo", "max"]:
+		var panel := _panel(Color(0.10, 0.24, 0.20, 0.94), 5, 8)
+		panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		panel.size = Vector2(132, 30)
+		panel.hide()
+		_root.add_child(panel)
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 5)
+		panel.add_child(row)
+		var dot := StatusDot.new()
+		dot.custom_minimum_size = Vector2(10, 10)
+		dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		row.add_child(dot)
+		var name_label := _label("", 13, LIGHT_TEXT)
+		name_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		row.add_child(name_label)
+		_student_markers[actor] = {"panel": panel, "dot": dot, "label": name_label}
+
+
+func update_student_markers(camera: Camera3D, actors: Dictionary) -> void:
+	if camera == null or not camera.is_inside_tree() or not is_instance_valid(_root):
+		return
+	var viewport_size := get_viewport().get_visible_rect().size
+	var safe_area := Rect2(Vector2(8, 8), viewport_size - Vector2(16, 16))
+	var crosshair_area := Rect2(viewport_size * 0.5 - Vector2(30, 30), Vector2(60, 60))
+	var occupied: Array[Rect2] = []
+	var face_areas: Array[Rect2] = []
+	for pupil_value in actors.values():
+		var visible_pupil := pupil_value as Node3D
+		if visible_pupil == null or not visible_pupil.is_inside_tree() or not visible_pupil.has_method("eyes_transform"):
+			continue
+		var eyes_at := Transform3D(visible_pupil.eyes_transform()).origin
+		if camera.is_position_behind(eyes_at):
+			continue
+		var face_center := camera.unproject_position(eyes_at)
+		var face_top := camera.unproject_position(eyes_at + Vector3.UP * 0.18)
+		var face_bottom := camera.unproject_position(eyes_at - Vector3.UP * 0.16)
+		var face_height := maxf(12.0, absf(face_bottom.y - face_top.y))
+		face_areas.append(Rect2(Vector2(face_center.x - face_height * 0.55, minf(face_top.y, face_bottom.y)), Vector2(face_height * 1.1, face_height)))
+	var order := [_speaker, _actor, "leo", "max"]
+	var drawn: Array[String] = []
+	for actor: String in order:
+		if actor.is_empty() or drawn.has(actor) or not _student_markers.has(actor):
+			continue
+		drawn.append(actor)
+		var entry: Dictionary = _student_markers[actor]
+		var marker: PanelContainer = entry["panel"]
+		marker.hide()
+		if _menu_open or _editing or (actor != _speaker and Time.get_ticks_msec() > _show_names_until):
+			continue
+		var pupil := actors.get(actor) as Node3D
+		if pupil == null or not pupil.is_inside_tree():
+			continue
+		var eyes := pupil.global_position + Vector3.UP * 1.22
+		if pupil.has_method("eyes_transform"):
+			eyes = Transform3D(pupil.eyes_transform()).origin
+		var head := eyes + Vector3.UP * 0.28
+		if camera.is_position_behind(head):
+			continue
+		var query := PhysicsRayQueryParameters3D.create(camera.global_position, eyes, 1 | 2 | 4)
+		var viewer := camera.get_parent() as CollisionObject3D
+		if viewer != null:
+			query.exclude = [viewer.get_rid()]
+		var hit := camera.get_world_3d().direct_space_state.intersect_ray(query)
+		if not hit.is_empty() and hit.get("collider") != pupil:
+			continue
+		var screen := camera.unproject_position(head)
+		marker.size = Vector2(132, 30)
+		var bounds := Rect2()
+		var found := false
+		for shift in [0.0, 72.0, -72.0, 144.0, -144.0]:
+			var candidate := Rect2(screen - Vector2(66, 34) + Vector2(shift, 0), marker.size)
+			if not safe_area.encloses(candidate) or candidate.intersects(crosshair_area) or _marker_overlays_ui(candidate):
+				continue
+			var overlaps := false
+			for other in occupied + face_areas:
+				if candidate.intersects(other):
+					overlaps = true
+					break
+			if not overlaps:
+				bounds = candidate
+				found = true
+				break
+		if not found:
+			continue
+		marker.position = bounds.position
+		var label: Label = entry["label"]
+		var activity := " · выбран" if actor == _actor else ""
+		if actor == _speaker and not _replaying:
+			activity = " · говорит"
+		label.text = _actor_name(actor) + activity
+		var dot: StatusDot = entry["dot"]
+		if actor == _speaker:
+			var pulse := 0.65 + 0.35 * (0.5 + 0.5 * sin(float(Time.get_ticks_msec()) * 0.009))
+			dot.tint = Color(1.0, 0.76, 0.35, pulse) if _replaying else Color(0.47, 0.96, 0.75, pulse)
+		else:
+			dot.tint = Color(0.66, 0.75, 0.68, 0.75)
+		dot.queue_redraw()
+		marker.show()
+		occupied.append(bounds)
+
+
+func _marker_overlays_ui(bounds: Rect2) -> bool:
+	for control in [_top_panel, _student_panel, _toast_panel, _speech_panel, _text_panel, _listening_panel]:
+		if is_instance_valid(control) and control.is_visible_in_tree() and bounds.intersects(control.get_global_rect()):
+			return true
+	if is_instance_valid(_prompt_center) and _prompt_center.is_visible_in_tree():
+		var panel := _prompt_label.get_parent() as Control
+		if panel != null and bounds.intersects(panel.get_global_rect()):
+			return true
+	if is_instance_valid(_hints_center) and _hints_center.is_visible_in_tree() and _hints_center.get_child_count() > 0:
+		var hints := _hints_center.get_child(0) as Control
+		if hints != null and bounds.intersects(hints.get_global_rect()):
+			return true
+	var guide := get_node_or_null("FirstLessonGuide")
+	if guide != null:
+		for element in ["FirstLessonCard", "FirstLessonBadge"]:
+			var card := guide.find_child(element, true, false) as Control
+			if card != null and card.is_visible_in_tree() and bounds.intersects(card.get_global_rect()):
+				return true
+	var coach := get_node_or_null("Coach")
+	if coach != null and coach.has_method("visible_bounds") and bounds.intersects(coach.visible_bounds()):
+		return true
+	var line_card := get_node_or_null("LineCard")
+	if line_card != null and line_card.has_method("visible_bounds") and bounds.intersects(line_card.visible_bounds()):
+		return true
+	return false
 
 
 func _separator() -> Control:
@@ -486,10 +648,10 @@ func _build_menu() -> void:
 	_menu_overlay.add_child(center)
 	_fill(center)
 	var frame = _panel(Color(0.985, 0.978, 0.946, 1.0), 18, 14)
-	frame.custom_minimum_size = Vector2(550, 0)
+	frame.custom_minimum_size = Vector2(640, 0)
 	center.add_child(frame)
 	var stack = Control.new()
-	stack.custom_minimum_size = Vector2(512, 520)
+	stack.custom_minimum_size = Vector2(602, 520)
 	frame.add_child(stack)
 
 	var pause = _page("Пауза", "Вернись к уроку или настрой занятие.")
@@ -581,19 +743,27 @@ func _build_settings_page(stack: Control) -> void:
 	_ai_toggle = CheckButton.new()
 	_ai_toggle.text = "Использовать ИИ"
 	_voice_toggle = CheckButton.new()
-	_voice_toggle.text = "Синтетический голос учеников"
+	_voice_toggle.text = "Озвучивать учеников"
 	_subtitles_toggle = CheckButton.new()
-	_subtitles_toggle.text = "Автоматические субтитры"
-	for toggle in [_ai_toggle, _voice_toggle, _subtitles_toggle]:
+	_subtitles_toggle.text = "Субтитры учеников"
+	_feedback_toggle = CheckButton.new()
+	_feedback_toggle.text = "Разбор моих фраз"
+	var toggles := GridContainer.new()
+	toggles.columns = 2
+	toggles.add_theme_constant_override("h_separation", 20)
+	page.add_child(toggles)
+	for toggle in [_ai_toggle, _voice_toggle, _subtitles_toggle, _feedback_toggle]:
 		toggle.add_theme_font_size_override("font_size", 15)
 		_decorate_toggle(toggle)
+		toggle.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		toggle.custom_minimum_size.y = 30
-		page.add_child(toggle)
+		toggles.add_child(toggle)
 	_ai_toggle.toggled.connect(func(value: bool) -> void: _change_option("ai", value))
 	_voice_toggle.toggled.connect(func(value: bool) -> void: _change_option("voice", value))
 	_subtitles_toggle.toggled.connect(func(value: bool) -> void: _change_option("subtitles", value))
+	_feedback_toggle.toggled.connect(func(value: bool) -> void: _change_option("line_feedback", value))
 
-	_privacy_label = _label("Голос синтетический. Если ИИ включён, текст и речь передаются в OpenAI, слайд — по твоему запросу.", 13, MUTED)
+	_privacy_label = _label("Голоса синтетические. ИИ получает речь и текст, для разбора — только текст. Слайды отправляются по запросу.", 13, MUTED)
 	_privacy_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	page.add_child(_privacy_label)
 
@@ -607,11 +777,11 @@ func _build_settings_page(stack: Control) -> void:
 	var speed_spacer = Control.new()
 	speed_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	speed_header.add_child(speed_spacer)
-	_speed_value = _label("0,8×", 14, MINT)
+	_speed_value = _label("1,00×", 14, MINT)
 	speed_header.add_child(_speed_value)
 	_speed_slider = HSlider.new()
-	_speed_slider.min_value = 0.5
-	_speed_slider.max_value = 1.0
+	_speed_slider.min_value = 0.25
+	_speed_slider.max_value = 1.5
 	_speed_slider.step = 0.05
 	_speed_slider.custom_minimum_size.y = 20
 	_decorate_slider(_speed_slider)
@@ -682,8 +852,8 @@ func _build_controls_page(stack: Control) -> void:
 	var right = VBoxContainer.new()
 	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	left.add_theme_constant_override("separation", 8)
-	right.add_theme_constant_override("separation", 8)
+	left.add_theme_constant_override("separation", 3)
+	right.add_theme_constant_override("separation", 3)
 	columns.add_child(left)
 	columns.add_child(right)
 	for item in [
@@ -691,23 +861,28 @@ func _build_controls_page(stack: Control) -> void:
 		["Мышь", "осмотреться"],
 		["C", "освободить / захватить курсор"],
 		["Shift", "идти быстрее"],
-		["E", "взять / положить / использовать"],
+		["E", "взять / положить / выбрать ученика"],
 		["ЛКМ", "указать"],
 		["ПКМ", "показать предмет"],
 		["R + мышь", "повернуть предмет"],
 		["T", "повернуть слой кубика"],
-		["F", "сесть / встать"]
+		["F", "сесть / встать"],
+		["P", "включить показ"],
+		["← →", "переключить слайды"],
+		["I", "импортировать слайды"]
 	]:
 		left.add_child(_key_hint(item[0], item[1]))
 	for item in [
-		["P", "включить показ"],
-		["← →", "переключить слайды"],
-		["I", "импортировать слайды"],
-		["Q", "дать слово ученику"],
+		["Q", "попросить ученика задать вопрос"],
 		["Tab", "выбрать ученика"],
+		["G", "открыть / закрыть сценарий урока"],
+		["[ / ]", "предыдущий / следующий шаг"],
+		["L", "сменить сценарий"],
+		["V", "получить слова для тренировки"],
 		["Enter", "написать реплику"],
 		["Пробел", "удерживать, пока говоришь"],
-		["H", "попросить подсказку"],
+		["H", "подсказка помощника"],
+		["B", "разбор последней реплики"],
 		["J / K", "повторить звук / открыть текст"],
 		["Esc", "пауза и настройки"]
 	]:
@@ -778,6 +953,7 @@ func _history_load_dictionary(path: String) -> void:
 	_history_words_result.hide()
 	if _history_recap.load_d24(path):
 		_history_dictionary_status.text = "Записей в словаре D24 — %d" % _history_recap.dictionary_size()
+		practice_dictionary_loaded.emit(path)
 	else:
 		_history_dictionary_status.text = "Не удалось открыть словарь. Выбери CSV, выгруженный из D24."
 	_history_words_action.disabled = _history_recap.dictionary_size() == 0
@@ -863,7 +1039,7 @@ func _change_option(key: String, value: Variant) -> void:
 
 func _refresh_option_labels() -> void:
 	if is_instance_valid(_speed_value):
-		_speed_value.text = ("%.2f×" % float(_options.get("speed", 0.8))).replace(".", ",")
+		_speed_value.text = ("%.2f×" % float(_options.get("speed", 1.0))).replace(".", ",")
 	if is_instance_valid(_sensitivity_value):
 		_sensitivity_value.text = "%d%%" % int(round(float(_options.get("sensitivity", 0.002)) / 0.002 * 100.0))
 
@@ -893,15 +1069,21 @@ func _item_name(item: String) -> String:
 
 
 func _refresh_status() -> void:
-	if not is_instance_valid(_actor_label):
+	if not is_instance_valid(_status_label):
 		return
-	var student = _actor_name(_actor)
-	if _speaking:
-		_actor_label.text = ("%s · повтор" if _replaying else "%s · говорит") % student
+	if _recording:
+		_status_label.text = "Идёт запись"
+	elif _speaking:
+		_status_label.text = "Повтор записи" if _replaying else "Ученик говорит"
+	elif _thinking:
+		_status_label.text = "ИИ думает…"
 	elif _busy:
-		_actor_label.text = "%s · отвечает" % student
+		_status_label.text = "Ученик выполняет задание"
 	else:
-		_actor_label.text = "%s · слушает" % student
+		_status_label.text = "Жду реплику"
+	_student_label.text = "%s  ·  Tab сменить" % _actor_name(_actor)
+	_speaker_label.visible = _speaking and not _speaker.is_empty()
+	_speaker_label.text = ("Повтор: " if _replaying else "Сейчас говорит: ") + _actor_name(_speaker) if _speaker_label.visible else ""
 	var ai = bool(_options.get("ai", false))
 	var can_try = ai
 	if not ai:
@@ -914,6 +1096,9 @@ func _refresh_status() -> void:
 	elif _voice_state == "ready" and _connected:
 		_connection_label.text = "Голос готов"
 		_status_dot.tint = Color(0.10, 0.47, 0.34, 1.0)
+	elif _voice_state == "waiting":
+		_connection_label.text = "Можно говорить"
+		_status_dot.tint = Color(0.11, 0.46, 0.40, 1.0)
 	elif _voice_state == "no_connection":
 		_connection_label.text = "Нет связи"
 		_status_dot.tint = Color(0.66, 0.23, 0.16, 1.0)
@@ -1067,10 +1252,15 @@ func _hide_toast_after(generation: int, seconds: float) -> void:
 
 
 func set_status(actor: String, connected: bool, busy: bool, recording: bool, held: String,
-		voice_state: String = "unavailable", speaking: bool = false, replaying: bool = false) -> void:
+		voice_state: String = "unavailable", speaking: bool = false, replaying: bool = false,
+		speaker: String = "", thinking: bool = false) -> void:
+	if _actor != actor:
+		_show_names_until = Time.get_ticks_msec() + 4000
 	_actor = actor
+	_speaker = speaker if speaking else ""
 	_connected = connected
 	_busy = busy
+	_thinking = thinking
 	_speaking = speaking
 	_replaying = replaying
 	_recording = recording
@@ -1138,7 +1328,7 @@ func set_slide(active: bool, index: int, total: int, _title: String) -> void:
 
 
 func set_options(data: Dictionary) -> void:
-	for key in ["ai", "voice", "subtitles", "speed", "sensitivity", "input_device", "output_device"]:
+	for key in ["ai", "voice", "subtitles", "line_feedback", "speed", "sensitivity", "input_device", "output_device"]:
 		if data.has(key):
 			_options[key] = data[key]
 	if not is_instance_valid(_ai_toggle):
@@ -1147,7 +1337,8 @@ func set_options(data: Dictionary) -> void:
 	_ai_toggle.set_pressed_no_signal(bool(_options.get("ai", false)))
 	_voice_toggle.set_pressed_no_signal(bool(_options.get("voice", false)))
 	_subtitles_toggle.set_pressed_no_signal(bool(_options.get("subtitles", false)))
-	_speed_slider.set_value_no_signal(float(_options.get("speed", 0.8)))
+	_feedback_toggle.set_pressed_no_signal(bool(_options.get("line_feedback", true)))
+	_speed_slider.set_value_no_signal(float(_options.get("speed", 1.0)))
 	_sensitivity_slider.set_value_no_signal(float(_options.get("sensitivity", 0.002)))
 	_syncing = false
 	_refresh_option_labels()

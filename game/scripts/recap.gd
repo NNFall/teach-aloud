@@ -19,6 +19,10 @@ func dictionary_size() -> int:
 	return _entries.size()
 
 
+func english_terms() -> Array:
+	return _entries.map(func(row: Dictionary) -> String: return str(row["english"]))
+
+
 func load_d24(path: String) -> bool:
 	var file = FileAccess.open(path, FileAccess.READ)
 	if file == null:

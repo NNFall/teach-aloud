@@ -102,19 +102,14 @@ func set_hand(actor: String, raised: bool) -> void:
 func set_speaking(actor: String, value: bool) -> void:
 	var pupil = actors.get(actor)
 	if pupil != null:
-		pupil.set_speaking(value, _speech_playback() if value else null)
+		pupil.set_speaking(value, _speech_playback(actor) if value else null)
 		if value and is_instance_valid(_player) and not is_busy(actor):
 			_focus_on_teacher(actor)
 
 
-func _speech_playback() -> AudioStreamPlayer:
+func _speech_playback(actor: String) -> AudioStreamPlayer:
 	var voice := get_parent().get_node_or_null("Voice")
-	if voice != null:
-		for child: Node in voice.get_children():
-			var audio := child as AudioStreamPlayer
-			if audio != null and audio.playing and audio.stream is AudioStreamWAV:
-				return audio
-	return null
+	return voice.speech_player(actor) if voice != null else null
 
 
 func _focus_on_teacher(actor: String) -> void:

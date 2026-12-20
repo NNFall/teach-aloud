@@ -10,7 +10,6 @@ const RADIUS: float = 0.215
 const WALK_SPEED: float = 1.52
 const CARRY_SPEED: float = 1.14
 const WAYPOINT_DISTANCE: float = 0.042
-const STEP_CYCLE: float = 0.88
 const CHAIR_SPEED: float = 1.65
 
 var pupil_id: String
@@ -30,7 +29,6 @@ var _rest_angles: Dictionary = {}
 var _route := PackedVector2Array()
 var _waypoint: int = 0
 var _speed: float = 0.0
-var _gait: float = 0.0
 var _stride: float = 0.0
 var _travel := Vector3.ZERO
 var _turn_speed: float = 0.0
@@ -89,8 +87,8 @@ func configure(id: String, label: String, asset_path: String) -> void:
 	add_child(_model)
 	_model_rest = _model.position
 	_face.setup(_model, id == "max")
-	_feet.setup(_model)
-	for tag: String in ["Body", "Head", "ArmL", "ArmR", "ElbowL", "ElbowR", "HandL", "HandR", "GripL", "GripR", "LegL", "LegR", "KneeL", "KneeR"]:
+	_feet.setup(_model, 1 if id == "max" else 0)
+	for tag: String in ["Body", "Head", "ArmL", "ArmR", "ElbowL", "ElbowR", "HandL", "HandR", "GripL", "GripR"]:
 		var joint := _model.find_child(tag, true, false) as Node3D
 		if joint != null:
 			_pivots[tag] = joint
@@ -304,10 +302,6 @@ func _step_route(delta: float) -> void:
 		stalled_seconds = 0.0
 
 	_travel = Vector3(motion.x, 0, motion.y) / delta
-	var pivot_steps := absf(turn) * 0.13 if is_standing() else 0.0
-	_gait += (motion.length() + pivot_steps) * TAU / STEP_CYCLE
-	var stride_target := minf((_travel.length() + absf(_turn_speed) * 0.11) / WALK_SPEED, 1.0) if is_standing() else 0.0
-	_stride = move_toward(_stride, stride_target, delta * 5.6)
 
 
 func _chair_shift() -> float:
@@ -319,21 +313,12 @@ func _animate(delta: float) -> void:
 		return
 	_reach = move_toward(_reach, _reach_target, delta * 4.7)
 	_sit = move_toward(_sit, 1.0 if _seated else 0.0, delta * CHAIR_SPEED)
-	var hand_wanted := 1.0 if _time < _hand_until and not has_payload and _stride < 0.15 else 0.0
-	_hand = move_toward(_hand, hand_wanted, delta * 3.4)
-	var point_wanted := 1.0 if _time < _point_until and not has_payload and _stride < 0.15 else 0.0
-	_point = move_toward(_point, point_wanted, delta * 5.2)
-	var hop := absf(cos(_gait))
-	var step := sin(_gait) * _stride
 	var crouch := clampf((0.72 - (_reach_height - global_position.y)) * 1.58, 0.0, 1.0) * _reach
-	var bob := hop * _stride * 0.023 + sin(_time * 2.45) * 0.004
 	var seat_blend := smoothstep(0.40, 1.0, _sit)
 	var seat_transition := sin(_sit * PI)
 	var slide := _chair_shift()
-	var seat_step := sin(slide * TAU) * seat_transition
 	var local_seat_shift := global_basis.inverse() * _seat_offset * slide
 	_body_shape.position = Vector3(0, 0.65, 0) + local_seat_shift
-	var standing_bob := maxf(bob, 0.0) - _stride * 0.022
 	var high_surface := smoothstep(0.52, 0.75, _reach_height - global_position.y)
 	var large_load := smoothstep(0.20, 0.38, maxf(_reach_size.x, _reach_size.z))
 	var upright_reach := high_surface * large_load
@@ -342,35 +327,50 @@ func _animate(delta: float) -> void:
 		var extension := to_local(_reach_contact).z
 		var forward_scale := lerpf(1.0, 0.52 if _setting_down else 0.80, upright_reach)
 		advance = clampf((extension - 0.42) * 0.66, 0.0, 0.132) * _reach * forward_scale
-	var lean_shift := Vector3(0, -advance * 0.21, advance)
-	_model.position = _model_rest + local_seat_shift + lean_shift + Vector3(0, standing_bob - seat_blend * 0.085 - crouch * 0.27, 0)
+	var feet_root := global_position + _seat_offset * slide
+	_feet.advance(delta, feet_root, rotation.y, _travel, _turn_speed, has_payload, not is_standing(), seat_blend, crouch)
+	_stride = _feet.effort
+	var hand_wanted := 1.0 if _time < _hand_until and not has_payload and _stride < 0.15 else 0.0
+	_hand = move_toward(_hand, hand_wanted, delta * 3.4)
+	var point_wanted := 1.0 if _time < _point_until and not has_payload and _stride < 0.15 else 0.0
+	_point = move_toward(_point, point_wanted, delta * 5.2)
+	var stride_width := 0.026 if not has_payload else 0.020
+	var sway: float = _feet.sway * stride_width
+	var bob: float = _feet.bob * 0.016 - _stride * 0.021
+	_model.position = _model_rest + local_seat_shift + Vector3(
+		sway, bob - advance * 0.21 - seat_blend * 0.085 - crouch * 0.27, advance)
+	_model.position.y -= _feet.fit_hips()
+	_feet.apply(rotation.y)
 	var seated_sway := sin(_time * 1.07) * seat_blend * 0.029
 	var reach_lean := 0.22
 	if _reach_contact.is_finite() and _reach > 0.001:
 		var extension := to_local(_reach_contact).z
 		reach_lean += clampf((extension - 0.28) * 0.94, 0.0, 0.27)
 	reach_lean = lerpf(reach_lean, 0.10 if _setting_down else 0.23, upright_reach)
-	var torso_pitch := 0.061 * _stride + _reach * reach_lean + crouch * 0.53 + seat_transition * 0.31
-	var torso_turn := clampf(_turn_speed * 0.028, -0.15, 0.15)
-	_joint("Body", Vector3(torso_pitch, sin(_gait) * _stride * 0.07 + torso_turn, sin(_time * 1.58) * 0.022 + seated_sway))
-	_joint("LegL", Vector3(lerpf(step * 0.50 - crouch * 0.93, -1.56, seat_blend) - seat_transition * 0.12, 0, seat_step * 0.14))
-	_joint("LegR", Vector3(lerpf(-step * 0.50 - crouch * 0.93, -1.56, seat_blend) + seat_transition * 0.12, 0, -seat_step * 0.14))
-	_joint("KneeL", Vector3(lerpf(maxf(0.0, step) * 0.59 + crouch * 1.43, 1.52, seat_blend), 0, 0))
-	_joint("KneeR", Vector3(lerpf(maxf(0.0, -step) * 0.59 + crouch * 1.43, 1.52, seat_blend), 0, 0))
-	_feet.tick(delta, global_position.y, rotation.y, seat_blend, crouch, global_basis * lean_shift)
+	var torso_pitch := (0.044 if has_payload else 0.092) * _stride + _reach * reach_lean + crouch * 0.53 + seat_transition * 0.31
+	var torso_turn := clampf(_turn_speed * (0.015 if has_payload else 0.024), -0.11, 0.11)
+	var reach: Vector2 = _feet.reach
+	var counter_turn := (reach.x - reach.y) * (0.021 if has_payload else 0.068)
+	var torso_roll: float = -_feet.sway * (0.031 if has_payload else 0.068)
+	var rest_sway := sin(_time * 1.58) * 0.018 * (1.0 - _stride)
+	_joint("Body", Vector3(torso_pitch, counter_turn + torso_turn, torso_roll + rest_sway + seated_sway))
 
 	var work := maxf(_reach, 1.0 if has_payload else 0.0)
 	var work_upper := lerpf(-0.88, -1.04 + crouch * 0.79, _reach)
 	var work_elbow := lerpf(-0.92, -0.31 + crouch * 0.28, _reach)
 	var balance := torso_turn * 0.7
 	var seat_arms := -0.27 * seat_transition - 0.13 * seat_blend
-	_joint("ArmL", Vector3(lerpf(-step * 0.36 + balance + seat_arms, work_upper, work), 0, -0.08 * work))
-	var arm_right := lerpf(lerpf(step * 0.36 - balance + seat_arms, work_upper, work), -1.38, _point)
-	_joint("ArmR", Vector3(lerpf(arm_right, -2.52, _hand), 0, lerpf(0.08 * work, -0.19, _hand)))
-	_joint("ElbowL", Vector3(lerpf(-0.11, work_elbow, work), 0, 0))
-	_joint("ElbowR", Vector3(lerpf(lerpf(-0.11, work_elbow, work), -0.58, _hand), 0, 0))
-	_joint("HandL", Vector3.ZERO)
-	_joint("HandR", Vector3(0, 0, sin(_time * 7.0) * _hand * 0.09))
+	var left_swing := reach.x * 0.37 + balance + seat_arms
+	var right_swing := reach.y * 0.37 - balance + seat_arms
+	_joint("ArmL", Vector3(lerpf(left_swing, work_upper, work), 0, lerpf(0.048, -0.08, work)))
+	var arm_right := lerpf(lerpf(right_swing, work_upper, work), -1.38, _point)
+	_joint("ArmR", Vector3(lerpf(arm_right, -2.52, _hand), 0, lerpf(lerpf(-0.048, 0.08, work), -0.19, _hand)))
+	var elbow_left := -0.16 - _stride * 0.11 + minf(reach.x, 0.0) * 0.27
+	var elbow_right := -0.16 - _stride * 0.11 + minf(reach.y, 0.0) * 0.27
+	_joint("ElbowL", Vector3(lerpf(elbow_left, work_elbow, work), 0, 0))
+	_joint("ElbowR", Vector3(lerpf(lerpf(elbow_right, work_elbow, work), -0.58, _hand), 0, 0))
+	_joint("HandL", Vector3(reach.x * (1.0 - work) * 0.07, 0, 0))
+	_joint("HandR", Vector3(reach.y * (1.0 - work) * 0.07, 0, sin(_time * 7.0) * _hand * 0.09))
 	_carry_heading = lerp_angle(_carry_heading, _carry_target_heading, 1.0 - exp(-16.0 * delta))
 	_update_grip()
 	if delta > 0.0:
@@ -393,7 +393,10 @@ func _aim_head(delta: float, upright_reach: float) -> void:
 	if head == null:
 		return
 	var rest: Vector3 = _rest_angles["Head"]
-	var wanted := rest + Vector3(sin(_time * 1.9) * 0.026, sin(_time * 1.2) * 0.047, 0.0)
+	var body := head.get_parent_node_3d()
+	var wanted := rest + Vector3(
+		sin(_time * 1.9) * 0.026 * (1.0 - _stride) - body.rotation.x * _stride * 0.55,
+		sin(_time * 1.2) * 0.047 * (1.0 - _stride), -body.rotation.z * _stride * 0.81)
 	if _have_focus:
 		var parent := head.get_parent_node_3d()
 		var direction := parent.global_basis.inverse() * (_focus - (head.global_position + Vector3.UP * 0.13))
@@ -427,7 +430,7 @@ func _animate_face(delta: float) -> void:
 
 
 func _update_grip() -> void:
-	var shoulder_sway := sin(_gait) * _stride * 0.009
+	var shoulder_sway: float = _feet.sway * 0.006
 	var depth := absf(cos(_carry_heading)) * _carried_size.z + absf(sin(_carry_heading)) * _carried_size.x
 	var rear := lerpf(0.175, 0.222, smoothstep(0.12, 0.32, depth))
 	carry_anchor.position = _model.position + Vector3(shoulder_sway, 0.864 - _reach * 0.085, rear + depth * 0.5)

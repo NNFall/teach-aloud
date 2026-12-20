@@ -15,6 +15,7 @@ var _expression: float = 0.0
 var _mouth: float = 0.0
 var _mouth_width: float = 0.0
 var _playback: AudioStreamPlayer
+var _live_speech: RefCounted
 var _samples := PackedByteArray()
 var _rate: int = 0
 var _channels: int = 1
@@ -36,8 +37,12 @@ func setup(model: Node3D, second: bool) -> void:
 
 func set_speech(playback: AudioStreamPlayer) -> void:
 	_playback = playback
+	_live_speech = null
 	_samples.clear()
 	if is_instance_valid(_playback):
+		if _playback.has_meta("streamed_speech"):
+			_live_speech = _playback.get_meta("streamed_speech")
+			return
 		var wave := _playback.stream as AudioStreamWAV
 		if wave != null and wave.format == AudioStreamWAV.FORMAT_16_BITS:
 			_samples = wave.data
@@ -105,26 +110,34 @@ func _update_mouth(delta: float) -> void:
 
 
 func _sample_speech() -> Vector2:
-	if not is_instance_valid(_playback) or not _playback.playing or _samples.is_empty():
+	if not is_instance_valid(_playback) or not _playback.playing:
 		return Vector2.ZERO
 
 	# Use the samples already going to the speakers. Pauses and muted text stay quiet.
-	var position := _playback.get_playback_position() + AudioServer.get_time_since_last_mix() - _latency
-	if position < 0.0:
+	var samples: PackedByteArray = _samples
+	var rate: int = _rate
+	var channels: int = _channels
+	var position: float = _playback.get_playback_position() + AudioServer.get_time_since_last_mix() - _latency
+	if _live_speech != null:
+		samples = _live_speech.pcm
+		rate = _live_speech.rate
+		channels = 1
+		position = _live_speech.sample_position()
+	if position < 0.0 or samples.is_empty():
 		return Vector2.ZERO
-	var center := int(position * _rate)
-	var frame_bytes := 2 * _channels
-	var start := maxi(0, center - int(_rate * 0.007))
-	var end := mini(floori(float(_samples.size()) / frame_bytes), center + int(_rate * 0.010))
+	var center := int(position * rate)
+	var frame_bytes := 2 * channels
+	var start := maxi(0, center - int(rate * 0.007))
+	var end := mini(floori(float(samples.size()) / frame_bytes), center + int(rate * 0.010))
 	var energy: float = 0.0
 	var change: float = 0.0
 	var previous: float = 0.0
 	var count: int = 0
 	for frame in range(start, end, 4):
 		var offset := frame * frame_bytes
-		var sample := float(_samples.decode_s16(offset)) / 32768.0
-		if _channels == 2:
-			sample = (sample + float(_samples.decode_s16(offset + 2)) / 32768.0) * 0.5
+		var sample := float(samples.decode_s16(offset)) / 32768.0
+		if channels == 2:
+			sample = (sample + float(samples.decode_s16(offset + 2)) / 32768.0) * 0.5
 		energy += sample * sample
 		change += absf(sample - previous)
 		previous = sample

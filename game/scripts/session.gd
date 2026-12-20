@@ -1,8 +1,19 @@
 extends Node
 
+signal turn_recorded(row: Dictionary)
+signal practice_started
+signal pupil_action_finished(actor: String, action: Dictionary, success: bool)
+
 const TEST_COMMANDS := preload("res://scripts/offline.gd")
 const SLIDES := preload("res://scripts/slides.gd")
 const HISTORY_FILE := "user://lesson-history.json"
+const WORDS_FILE := "user://practice-words.json"
+const PRACTICE_TOPICS := {
+	"hello": ["today", "question", "answer", "try", "first", "greet", "start", "ready", "name"],
+	"box": ["pick up", "cardboard box", "corner", "tool", "first", "bring", "put", "desk", "box", "move"],
+	"cube": ["turn", "colourful", "try", "mean", "first", "hold", "show", "side", "colour", "color"],
+	"lesson": ["question", "answer", "first", "tool", "try", "turn", "pick up", "corner", "today"],
+}
 const HISTORY_LIMIT := 150
 const SCENE_ACTIONS := ["open", "close", "next_slide", "previous_slide"]
 const PUPIL_ACTIONS := ["take", "place", "give", "move", "look", "point", "turn", "sit", "stand", "raise_hand", "stop"]
@@ -17,6 +28,7 @@ var slides
 var ui
 var voice
 var interaction
+var practice_guide: Node
 
 var _test_commands
 var _clarifications: Dictionary = {}
@@ -28,6 +40,8 @@ var _speech: Dictionary = {}
 var _replies: Array[Dictionary] = []
 var _slide_request: Dictionary = {}
 var _has_hint := false
+var _practice_pool: Array[String] = []
+var _practice_words: Array[String] = []
 var _current_lesson: Array = []
 var _attempts: Array = []
 var _test_mode := false
@@ -49,12 +63,18 @@ func setup(dependencies: Dictionary, initial_options: Dictionary, test_mode: boo
 		_test_commands = TEST_COMMANDS.new()
 	else:
 		_load_history()
+		if FileAccess.file_exists(WORDS_FILE):
+			var data: Variant = JSON.parse_string(FileAccess.get_file_as_string(WORDS_FILE))
+			if data is Array:
+				_select_practice_pool(data)
 	voice.availability.connect(_voice_available)
 	voice.turn_received.connect(_receive_turn)
 	voice.analysis_received.connect(_receive_analysis)
 	voice.speech_started.connect(_speech_started)
 	voice.speech_ended.connect(_speech_ended)
 	voice.failed.connect(_voice_failed)
+	if voice.has_signal("retrying"):
+		voice.connect("retrying", _voice_retrying)
 	students.finished.connect(_actions_finished)
 	interaction.event_happened.connect(on_interaction)
 
@@ -122,6 +142,8 @@ func cancel_service_requests() -> void:
 	_queued_turn.clear()
 	_slide_request.clear()
 	_replies.clear()
+	if voice.has_method("cancel_service_requests"):
+		voice.cancel_service_requests()
 
 
 func tick() -> void:
@@ -149,7 +171,13 @@ func give_floor() -> void:
 			_slide_request = {"actor": actor, "index": index, "revision": int(slides.get("deck_revision"))}
 			voice.analyze_slide(image, index)
 		else:
-			_send_text("Ask me one short question about the current lesson.", get_context(), "question")
+			var context := get_context()
+			context["request_kind"] = "student_question"
+			if is_instance_valid(practice_guide):
+				var exercise: Dictionary = practice_guide.practice_context()
+				if not exercise.get("completed", false):
+					context["practice_goal"] = str(exercise.get("prompt", "")).left(160)
+			_send_text("Ask me a question about our lesson.", context, "question")
 		return
 	_test_question(actor, page)
 
@@ -167,22 +195,62 @@ func _test_question(actor: String, page: Dictionary) -> void:
 		_deliver(actor, "What are we making today?", "question")
 
 
-func hint() -> void:
-	if not _accept_input():
-		return
-	if not _test_mode:
-		if _require_service():
-			_send_text("Give me one short hint so I can answer in English. Please wait for my answer.", get_context(), "hint")
-		return
-	var cue := "Начать объяснение можно с «We use it to…»."
-	var pending: Dictionary = _clarifications.get(active_student, {})
-	if not pending.is_empty():
-		cue = "Уточните цвет коробки или укажите на нужную коробку."
-		if str(pending.get("slot", "")) == "target":
-			cue = "Укажите на нужное место ЛКМ или опишите, где оно."
+func mark_hint_used() -> void:
 	_has_hint = true
-	_remember("hint", cue, active_student, "hint")
-	ui.notify(cue, 6.0)
+
+
+func begin_practice() -> void:
+	# Keep saved attempts and the last recording available for recap and replay.
+	# A new exercise has its own conversation and hint attribution.
+	_current_lesson.clear()
+	_clarifications.clear()
+	_last_teacher_event.clear()
+	_practice_words.clear()
+	_has_hint = false
+	practice_started.emit()
+
+
+func _select_practice_pool(terms: Array) -> void:
+	_practice_pool.clear()
+	for raw: Variant in terms:
+		if not raw is String:
+			continue
+		var term: String = raw.to_lower().strip_edges().trim_prefix("to ").get_slice("(", 0).strip_edges()
+		for topic: Array in PRACTICE_TOPICS.values():
+			if term in topic and term not in _practice_pool:
+				_practice_pool.append(term)
+
+
+func load_practice_dictionary(path: String) -> void:
+	var recap = preload("res://scripts/recap.gd").new()
+	if not recap.load_d24(path):
+		return
+	_select_practice_pool(recap.english_terms())
+	if not _test_mode:
+		# Persist only the subset usable by these classroom activities.
+		var saved := FileAccess.open(WORDS_FILE, FileAccess.WRITE)
+		if saved != null:
+			saved.store_string(JSON.stringify(_practice_pool))
+
+
+func practice_pair(topic: String, offset: int) -> Array:
+	var choices: Array = PRACTICE_TOPICS.get(topic, PRACTICE_TOPICS["lesson"])
+	var pool: Array = choices.filter(func(word: String) -> bool: return word in _practice_pool)
+	if pool.is_empty():
+		pool = choices
+	var pair: Array = []
+	for index in mini(2, pool.size()):
+		pair.append(pool[posmod(offset * 2 + index, pool.size())])
+	return pair
+
+
+func set_practice_words(words: Array) -> void:
+	_practice_words.clear()
+	for word: Variant in words:
+		if word is String and not word.is_empty() and word.length() <= 48:
+			_practice_words.append(word)
+		if _practice_words.size() == 2:
+			break
 
 
 func repeat() -> void:
@@ -221,6 +289,11 @@ func busy() -> bool:
 	return not _speech.is_empty() or not _queued_turn.is_empty() or not _slide_request.is_empty() or students.is_busy(active_student)
 
 
+func thinking() -> bool:
+	return not _queued_turn.is_empty() or not _slide_request.is_empty() \
+		or (not _speech.is_empty() and not voice.playing_speech())
+
+
 func using_ai() -> bool:
 	return bool(options.get("ai", true)) and voice.connected
 
@@ -248,6 +321,7 @@ func get_context() -> Dictionary:
 			visible = entry["visible_items"]
 	return {
 		"active_student": active_student,
+		"practice_words": _practice_words.duplicate(),
 		"items": world.describe_items(), "targets": world.describe_targets(), "students": actors,
 		"holding": world.held_by(active_student), "teacher_holding": world.held_by("teacher"),
 		"teacher_position": world.vector_json(player.global_position), "teacher_seated": player.seated,
@@ -300,7 +374,11 @@ func _accept_input() -> bool:
 
 func _called_student(text: String) -> String:
 	var lower := text.to_lower().strip_edges()
+	if lower.contains("leo") and lower.contains("max"):
+		return ""
 	for actor in ["leo", "max"]:
+		if lower.begins_with(actor + " is ") or lower.begins_with(actor + " has ") or lower.begins_with(actor + " was "):
+			continue
 		if lower == actor or lower.begins_with(actor + ",") or lower.begins_with(actor + " ") or lower.begins_with(actor + ":"):
 			return actor
 	return ""
@@ -318,17 +396,22 @@ func _receive_turn(data: Dictionary) -> void:
 		return
 	var request := _queued_turn.duplicate()
 	_queued_turn.clear()
-	var actor := str(data.get("actor", request["actor"]))
-	if not students.actors.has(actor):
-		actor = str(request["actor"])
-	active_student = actor
+	# A reply belongs to the student addressed when the turn began. Tab can
+	# already have selected somebody else for the teacher's next utterance.
+	var actor := str(request["actor"])
 	var transcribed := str(request["kind"]) == "audio"
 	var uncertain := bool(data.get("uncertain", false))
 	var input := str(data.get("transcript", request.get("text", ""))).strip_edges()
 	if transcribed and (uncertain or input.is_empty()):
 		_remember("recognition", "Реплика не распознана.", actor, "uncertain", "voice")
-		ui.notify("Речь не удалось распознать. Повторите или нажмите Enter.", 5.0)
+		ui.notify("Не удалось разобрать фразу. Скажи ещё раз или напиши через Enter.", 6.0)
 		return
+	if str(request["kind"]) in ["text", "audio"]:
+		var speaker := str(data.get("actor", actor))
+		if students.actors.has(speaker):
+			if active_student == actor and speaker != actor and input.to_lower().contains(speaker):
+				active_student = speaker
+			actor = speaker
 	if transcribed:
 		_remember("teacher", input, actor, "with_hint" if _has_hint else "independent", "voice")
 		_has_hint = false
@@ -366,6 +449,11 @@ func _respond(actor: String, speech: String, actions: Variant, mode: String) -> 
 		return
 	_plans[actor] = {"actions": actions.duplicate(true), "remaining": actions.duplicate(true), "speech": speech, "mode": mode}
 	_continue_plan(actor)
+	# Acknowledge acceptance while walking. Claims of success still wait for
+	# all the physical actions to finish, and failures keep their own notice.
+	if _plans.has(actor) and mode == "cloud" and speech == "Okay." and not only_stop:
+		_plans[actor]["acknowledged"] = true
+		_deliver(actor, speech, mode)
 
 
 func _validate_actions(actions: Variant) -> bool:
@@ -452,6 +540,13 @@ func _finish_plan(actor: String, success: bool, message: String) -> void:
 	var last: Dictionary = plan["actions"].back()
 	_last_teacher_event = {"type": "action_result", "actor": actor, "verb": last["verb"],
 		"object": last["object"], "target": last["target"], "ok": success, "reason": message}
+	if success:
+		for action: Dictionary in plan["actions"]:
+			pupil_action_finished.emit(actor, action.duplicate(true), true)
+	else:
+		pupil_action_finished.emit(actor, last.duplicate(true), false)
+	if success and plan.get("acknowledged", false):
+		return
 	if success or _test_mode:
 		_deliver(actor, phrase, str(plan["mode"]))
 	else:
@@ -504,7 +599,7 @@ func _deliver_now(actor: String, text: String, mode: String) -> void:
 	var spoken: bool = bool(options.get("voice", true)) and using_ai() and voice.can_speak
 	if spoken:
 		_speech = {"actor": actor, "text": text}
-		voice.speak(actor, text, clampf(float(options.get("speed", 0.62)), 0.25, 1.5))
+		voice.speak(actor, text, clampf(float(options.get("speed", 1.0)), 0.25, 1.5))
 	else:
 		_show_text_reply(actor, text)
 		students.set_speaking(actor, true)
@@ -523,12 +618,19 @@ func _speech_started(actor: String) -> void:
 	var text := str(_speech["text"])
 	_latest_reply = {"actor": actor, "text": text}
 	if bool(options.get("subtitles", false)):
-		ui.say(actor, text, maxf(5.0, voice.speech_length() + 1.0))
+		# The duration is unknown while the first audio packets arrive.
+		ui.say(actor, text, 0.0)
 
 
 func _speech_ended(actor: String) -> void:
 	students.set_speaking(actor, false)
+	if not _speech.is_empty() and bool(options.get("subtitles", false)) and ui.has_speech_text():
+		ui.say(actor, str(_speech["text"]), 2.5)
 	_speech.clear()
+
+
+func _voice_retrying(kind: String, _attempt: int) -> void:
+	ui.notify("Повторяю запрос озвучки…" if kind == "speak" else "Повторяю запрос…", 1.5)
 
 
 func _voice_failed(kind: String, message: String) -> void:
@@ -590,6 +692,7 @@ func _remember(role: String, text: String, actor: String, mode: String, input: S
 		_current_lesson.push_back(row)
 		if _current_lesson.size() > 12:
 			_current_lesson.pop_front()
+	turn_recorded.emit(row.duplicate(true))
 	if not _test_mode:
 		var file := FileAccess.open(HISTORY_FILE, FileAccess.WRITE)
 		if file != null:

@@ -13,6 +13,50 @@ const RUSSIAN := {
 	"corner_3": "дальний левый угол", "corner_4": "дальний правый угол", "door": "дверь", "window": "окно",
 }
 
+
+# Screen-space cues never alter the models or their materials. The wide dark
+# stroke keeps the finer mint line legible against both pale desks and props.
+class InteractionCues:
+	extends Control
+	var markers: Array[Vector2] = []
+	var focus_bounds := Rect2()
+	var focused := false
+	var reticle_state := 0 # 1: interaction, 2: open or close
+
+	func _draw() -> void:
+		var dark := Color(0.06, 0.21, 0.17, 0.94)
+		var light := Color(0.76, 1.0, 0.88, 1.0)
+		if focused:
+			for corner in 4:
+				_draw_corner(focus_bounds, corner, dark, 5.5)
+				_draw_corner(focus_bounds, corner, light, 2.2)
+		for point in markers:
+			draw_circle(point, 11.0, dark, true, -1.0, true)
+			draw_arc(point, 10.0, 0.0, TAU, 28, Color(0.76, 1.0, 0.88, 0.95), 1.4, true)
+			draw_string(ThemeDB.fallback_font, point + Vector2(-7.0, 5.0), "E",
+				HORIZONTAL_ALIGNMENT_CENTER, 14.0, 14, Color.WHITE)
+		if reticle_state != 0:
+			var center := size * 0.5
+			var accent := light if reticle_state == 1 else Color(1.0, 0.81, 0.48, 1.0)
+			draw_arc(center, 13.0, 0.0, TAU, 32, dark, 5.0, true)
+			draw_arc(center, 13.0, 0.0, TAU, 32, accent, 2.0, true)
+
+	func _draw_corner(bounds: Rect2, corner: int, tint: Color, width: float) -> void:
+		var right := corner == 1 or corner == 2
+		var bottom := corner >= 2
+		var radius := minf(6.0, minf(bounds.size.x, bounds.size.y) * 0.18)
+		var length := clampf(minf(bounds.size.x, bounds.size.y) * 0.28, 14.0, 26.0)
+		var x := bounds.end.x if right else bounds.position.x
+		var y := bounds.end.y if bottom else bounds.position.y
+		var sx := -1.0 if right else 1.0
+		var sy := -1.0 if bottom else 1.0
+		var center := Vector2(x + sx * radius, y + sy * radius)
+		var angle: float = [PI, PI * 1.5, 0.0, PI * 0.5][corner]
+		draw_arc(center, radius, angle, angle + PI * 0.5, 8, tint, width, true)
+		draw_line(Vector2(x + sx * radius, y), Vector2(x + sx * length, y), tint, width, true)
+		draw_line(Vector2(x, y + sy * radius), Vector2(x, y + sy * length), tint, width, true)
+
+
 var world
 var player
 var ui
@@ -22,9 +66,7 @@ var showing := false
 var _point_time := 0.0
 var _point_marker: MeshInstance3D
 var _marker_material: StandardMaterial3D
-var _outline: MeshInstance3D
-var _outline_mesh: ImmediateMesh
-var _outlined_id := ""
+var _cues: InteractionCues
 var _held := ""
 var _holding_rot := Basis.IDENTITY
 var _cube_turn: Tween
@@ -44,12 +86,13 @@ func setup(room, controller, interface) -> void:
 	_point_marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_point_marker.hide()
 	add_child(_point_marker)
-	_outline = MeshInstance3D.new()
-	_outline_mesh = ImmediateMesh.new()
-	_outline.mesh = _outline_mesh
-	_outline.material_override = _unlit(Color("8fe5cf"))
-	_outline.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(_outline)
+	_cues = InteractionCues.new()
+	_cues.name = "InteractionCues"
+	_cues.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var hud_root: Control = ui.get("_root")
+	hud_root.add_child(_cues)
+	_cues.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	hud_root.move_child(_cues, 0)
 
 
 func label(id: String) -> String:
@@ -69,7 +112,7 @@ func tick(delta: float, enabled: bool) -> void:
 		hit = {}
 		showing = false
 	_update_hold(delta)
-	_update_outline()
+	_update_cues(enabled)
 
 
 func selected() -> String:
@@ -89,15 +132,27 @@ func prompt() -> String:
 		if _in_reach() and (id == "floor" or id.begins_with("desk_") or id == "teacher_desk"):
 			return "E Положить  ·  %s" % held_text
 		return held_text
-	if _in_reach() and world.items.has(id):
-		if str(world.items[id]["holder"]).is_empty():
-			return "E Взять  ·  %s  ·  ЛКМ указать" % label(id)
+	if world.items.has(id) and str(world.items[id]["holder"]).is_empty():
+		var distance: float = player.camera.global_position.distance_to(Vector3(hit["position"]))
+		var meters := ("%.1f" % distance).replace(".", ",")
+		if _in_reach():
+			return "E Взять  ·  %s  ·  %s м  ·  ЛКМ указать" % [label(id), meters]
+		return "%s  ·  %s м  ·  Подойдите ближе, чтобы взять" % [label(id), meters]
 	if _in_reach() and id in ["laptop", "teacher_chair", "teacher_desk"]:
 		return "P Презентация  ·  F Сесть / встать" if id == "laptop" else "F Сесть / встать  ·  ЛКМ указать"
 	if _in_reach() and world.is_openable(id):
 		return "E Открыть / закрыть  ·  %s  ·  ЛКМ указать" % label(id)
 	if id in ["leo", "max"]:
-		return "%s  ·  Q дать слово  ·  Enter написать" % label(id)
+		var lesson := get_parent().get_node_or_null("Lesson")
+		var active := str(lesson.get("active_student")) if lesson != null else ""
+		if id == active:
+			var slides := get_parent().get_node_or_null("Slides")
+			var presenting := slides != null and bool(slides.get("active"))
+			var question := "Q вопрос по слайду" if presenting else "Q попросить ученика задать вопрос"
+			return "%s  ·  выбран  ·  %s" % [label(id), question]
+		if _in_reach():
+			return "%s  ·  E выбрать ученика" % label(id)
+		return "%s  ·  Tab выбрать ученика" % label(id)
 	if not pointed.is_empty():
 		return "Указано: %s" % label(pointed)
 	return "Enter Написать  ·  Пробел говорить  ·  Esc меню"
@@ -127,7 +182,7 @@ func interact() -> String:
 	if id in ["leo", "max"]:
 		if world.transfer_item(held, "teacher", id):
 			_emit("give", held, id)
-			return id
+			return ""
 		ui.notify("Руки ученика заняты.")
 		return ""
 	var pos: Vector3 = hit.get("position", Vector3.INF)
@@ -226,24 +281,103 @@ func _update_hold(delta: float) -> void:
 	node.global_transform = node.global_transform.interpolate_with(grip, 1.0 - exp(-13.0 * delta))
 
 
-func _update_outline() -> void:
+func _update_cues(enabled: bool) -> void:
+	if not is_instance_valid(_cues):
+		return
+	_cues.markers.clear()
+	_cues.focused = false
+	_cues.reticle_state = 0
+	var slides := get_parent().get_node_or_null("Slides")
+	var presenting := slides != null and bool(slides.get("active"))
+	if not enabled or showing or not str(world.held_by("teacher")).is_empty():
+		_cues.queue_redraw()
+		return
 	var id := selected()
-	var emphasize: bool = _in_reach() and world.items.has(id)
-	var wanted := id if emphasize else ""
-	if wanted == _outlined_id:
+	var free_item: bool = world.items.has(id) and str(world.items[id]["holder"]).is_empty()
+	if _in_reach():
+		if world.is_openable(id):
+			_cues.reticle_state = 2
+		elif free_item or id in ["leo", "max", "laptop", "teacher_chair"]:
+			_cues.reticle_state = 1
+	var screen := Rect2(Vector2.ZERO, _cues.size)
+	var safe := screen.grow_individual(-24.0, -72.0, -24.0, -86.0)
+	var occupied: Array[Rect2] = []
+	if free_item and _in_reach():
+		var bounds := _projected_bounds(id)
+		if bounds.size != Vector2.ZERO:
+			bounds = _minimum_bounds(bounds.grow(8.0), 34.0)
+			if safe.encloses(bounds):
+				_cues.focus_bounds = bounds
+				_cues.focused = true
+				var marker := Vector2(bounds.get_center().x, bounds.position.y - 14.0)
+				var marker_rect := Rect2(marker - Vector2(12, 12), Vector2(24, 24))
+				if safe.encloses(marker_rect):
+					_cues.markers.append(marker)
+					occupied.append(marker_rect)
+	# A focused prop stays usable while teaching with slides, but the extra
+	# nearby badges are hidden so the lesson screen stays uncluttered.
+	if presenting:
+		_cues.queue_redraw()
 		return
-	_outlined_id = wanted
-	_outline_mesh.clear_surfaces()
-	if not emphasize:
-		return
-	var bounds: AABB = world.box_for(id).grow(0.007)
-	_outline_mesh.surface_begin(Mesh.PRIMITIVE_LINES)
+	for item_id: String in world.items:
+		if item_id == id or not str(world.items[item_id]["holder"]).is_empty():
+			continue
+		var ray := _visible_item_hit(item_id)
+		if ray.is_empty() or player.camera.global_position.distance_to(Vector3(ray["position"])) > REACH:
+			continue
+		var bounds := _projected_bounds(item_id)
+		if bounds.size == Vector2.ZERO:
+			continue
+		var marker := Vector2(bounds.get_center().x, bounds.position.y - 14.0)
+		var marker_rect := Rect2(marker - Vector2(12, 12), Vector2(24, 24))
+		if not safe.encloses(marker_rect):
+			continue
+		var overlaps := false
+		for other in occupied:
+			if other.intersects(marker_rect):
+				overlaps = true
+				break
+		if not overlaps:
+			occupied.append(marker_rect)
+			_cues.markers.append(marker)
+	_cues.queue_redraw()
+
+
+func _visible_item_hit(id: String) -> Dictionary:
+	var entry: Dictionary = world.items[id]
+	var bounds: AABB = world.box_for(id)
+	var center := bounds.get_center()
+	if player.camera.is_position_behind(center):
+		return {}
+	var origin: Vector3 = player.camera.global_position
+	var query := PhysicsRayQueryParameters3D.create(origin, center, 1 | 2 | 4, [player.get_rid()])
+	query.collide_with_bodies = true
+	query.collide_with_areas = true
+	var ray := get_world_3d().direct_space_state.intersect_ray(query)
+	return ray if ray.get("collider") == entry["body"] else {}
+
+
+func _projected_bounds(id: String) -> Rect2:
+	var bounds: AABB = world.box_for(id)
+	var first := Vector2.ZERO
+	var last := Vector2.ZERO
 	for i in 8:
-		for bit in [1, 2, 4]:
-			if (i & bit) == 0:
-				_outline_mesh.surface_add_vertex(bounds.get_endpoint(i))
-				_outline_mesh.surface_add_vertex(bounds.get_endpoint(i | bit))
-	_outline_mesh.surface_end()
+		var point := bounds.get_endpoint(i)
+		if player.camera.is_position_behind(point):
+			return Rect2()
+		var projected: Vector2 = player.camera.unproject_position(point)
+		if i == 0:
+			first = projected
+			last = projected
+		else:
+			first = first.min(projected)
+			last = last.max(projected)
+	return Rect2(first, last - first)
+
+
+func _minimum_bounds(bounds: Rect2, minimum: float) -> Rect2:
+	var target_size := bounds.size.max(Vector2.ONE * minimum)
+	return Rect2(bounds.get_center() - target_size * 0.5, target_size)
 
 
 func _unlit(tint: Color) -> StandardMaterial3D:

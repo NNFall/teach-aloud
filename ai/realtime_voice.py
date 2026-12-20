@@ -5,11 +5,19 @@ No proposed action is executed here: the game validates and performs it later.
 """
 from array import array
 import base64
+import errno
 import io
 import json
+import logging
 import math
+from queue import Empty, Queue
+import re
+import socket
+import ssl
 import struct
 import sys
+from threading import Thread
+import time
 import wave
 
 from dialogue import ACTIONS, ACTORS, MAX_ACTIONS, TURN_INSTRUCTIONS, TURN_SCHEMA
@@ -24,6 +32,27 @@ MAX_IMAGE_BYTES = 3 * 1024 * 1024
 MAX_CONTEXT_BYTES = 32 * 1024
 MAX_ARGUMENT_BYTES = 64 * 1024
 FUNCTION = "pupil_turn"
+MAX_VOICE_SECONDS = 32
+ATTEMPT_SECONDS = 15
+MIN_RETRY_SECONDS = 2
+TEMPORARY_HTTP_STATUSES = {408, 500, 502, 503, 504}
+BLOCKED_HTTP_STATUSES = {401, 403, 429}
+BLOCKED_CODES = {
+    "invalid_api_key", "invalid_api_key_error", "insufficient_quota", "rate_limit_exceeded",
+    "authentication_error", "permission_error", "permission_denied", "rate_limit_error",
+}
+TEMPORARY_CODES = {"server_error", "internal_server_error", "service_unavailable", "overloaded_error"}
+TRANSIENT_ERRNOS = {
+    errno.ECONNABORTED, errno.ECONNREFUSED, errno.ECONNRESET, errno.EPIPE,
+    errno.ETIMEDOUT, errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH,
+}
+NAME_WORDS = set(ACTORS)
+COLOR_WORDS = {
+    "red", "blue", "yellow", "green", "orange", "white", "black", "gray",
+    "purple", "pink", "brown",
+}
+ARTICLES = {"a", "an", "the"}
+LOG = logging.getLogger("teach_aloud")
 
 # The transcript is a separate ASR result and only an imperfect guide to what
 # the native-audio model heard; use low confidence to stop actions, never to
@@ -100,31 +129,91 @@ def _fallback(context):
     return {"actor": actor, "speech": "Could you say that again?", "actions": []}
 
 
+class _UncertainRecognition(Exception):
+    def __init__(self, reason, transcript=""):
+        super().__init__(reason)
+        self.reason = reason
+        self.transcript = transcript
+
+
+class _RetryableVoiceError(APIError):
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
+        self.transcript = ""
+
+
 def _uncertain(transcript, logprobs):
     if not isinstance(transcript, str) or not transcript.strip():
         return True
     scores = []
+    weak_articles = []
     for item in logprobs if isinstance(logprobs, list) else []:
         if not isinstance(item, dict):
             continue
         score, token = item.get("logprob"), item.get("token")
         if type(score) not in (int, float) or not math.isfinite(score):
             continue
-        if isinstance(token, str) and not any(ch.isalpha() for ch in token):
-            continue
+        if isinstance(token, str):
+            if not any(ch.isalpha() for ch in token):
+                continue
+            if token.strip().casefold() in ARTICLES and score < -0.8:
+                weak_articles.append(score)
+                continue
         scores.append(score)
+    # A single weak article can be harmless, provided the other words were clear.
+    if len(weak_articles) != 1 or not scores or min(scores) < -0.8:
+        scores.extend(weak_articles)
     return bool(scores and (min(scores) < -2.0 or sum(scores) / len(scores) < -0.8))
 
 
-def _event_error(event):
-    info = event.get("error")
+def _reference_conflict(first, second):
+    first_words = re.findall(r"[^\W\d_]+", first.casefold().replace("grey", "gray"))
+    second_words = re.findall(r"[^\W\d_]+", second.casefold().replace("grey", "gray"))
+    for references in (COLOR_WORDS, NAME_WORDS):
+        earlier = tuple(dict.fromkeys(word for word in first_words if word in references))
+        later = tuple(dict.fromkeys(word for word in second_words if word in references))
+        if earlier and later and earlier != later:
+            return True
+    return False
+
+
+def _event_error(info, *, transcription=False):
     info = info if isinstance(info, dict) else {}
-    code = info.get("code")
+    code, kind, status = (info.get(field) for field in ("code", "type", "status"))
     if code == "unsupported_country_region_territory":
         raise APIError(status_message("voice", 403, code), blocked=True)
-    if code in ("invalid_api_key", "invalid_api_key_error", "insufficient_quota", "rate_limit_exceeded"):
+    if type(status) is int and status in BLOCKED_HTTP_STATUSES:
+        raise APIError(status_message("voice", status), blocked=True)
+    if any(isinstance(value, str) and value in BLOCKED_CODES for value in (code, kind)):
         raise APIError("OpenAI access to voice is unavailable for this key or quota.", blocked=True)
+    if (kind == "invalid_request_error" or info.get("param")
+            or isinstance(code, str) and code.startswith(("invalid_", "missing_", "unsupported_"))
+            or type(status) is int and 400 <= status < 500 and status != 408):
+        raise APIError("OpenAI rejected the voice request.")
+    if transcription:
+        raise _UncertainRecognition("transcription_failed")
+    if (type(status) is int and status in TEMPORARY_HTTP_STATUSES
+            or any(isinstance(value, str) and value in TEMPORARY_CODES for value in (code, kind))):
+        raise _RetryableVoiceError("OpenAI voice is temporarily unavailable.", "upstream_temporary")
     raise APIError("OpenAI rejected the voice request.")
+
+
+def _connection_error(error):
+    if isinstance(error, RealtimeError):
+        status = error.status
+        message = status_message("voice", status) if status else "OpenAI voice connection failed."
+        if status is None or status in TEMPORARY_HTTP_STATUSES:
+            return _RetryableVoiceError(message, "upstream_temporary" if status else "connection")
+        return APIError(message, blocked=status in BLOCKED_HTTP_STATUSES)
+    if isinstance(error, TimeoutError):
+        return _RetryableVoiceError("OpenAI voice timed out.", "timeout")
+    message = "Could not receive an OpenAI voice response."
+    if (isinstance(error, (ConnectionError, EOFError, ssl.SSLEOFError))
+            or isinstance(error, socket.gaierror) and error.errno == socket.EAI_AGAIN
+            or getattr(error, "errno", None) in TRANSIENT_ERRNOS):
+        return _RetryableVoiceError(message, "connection")
+    return APIError(message)
 
 
 def _valid_turn(data):
@@ -147,6 +236,10 @@ def _valid_turn(data):
 
 def _parse_response(response):
     if not isinstance(response, dict) or response.get("status") != "completed":
+        if isinstance(response, dict) and response.get("status") == "failed":
+            details = response.get("status_details")
+            if isinstance(details, dict) and details.get("error"):
+                _event_error(details["error"])
         raise APIError("OpenAI did not complete the voice response.")
     output = response.get("output")
     if not isinstance(output, list):
@@ -204,7 +297,7 @@ def _voice_session(stream, pcm, context, image):
         event = stream.receive()
         kind = event.get("type")
         if kind == "error":
-            _event_error(event)
+            _event_error(event.get("error"))
         if kind == "session.updated":
             audio = event.get("session", {}).get("audio", {}).get("input", {})
             if "turn_detection" not in audio or audio["turn_detection"] is not None:
@@ -225,59 +318,113 @@ def _voice_session(stream, pcm, context, image):
                      "audio": base64.b64encode(pcm[start:start + CHUNK_BYTES]).decode("ascii")})
     stream.send({"type": "input_audio_buffer.commit"})
 
-    # Transcription and acknowledgement can race; retain both by item id.
+    # The transcription can arrive before the commit acknowledgement or after the model response.
     results = {}
     deltas = {}
     committed_id = None
-    while committed_id is None:
-        event = stream.receive()
-        kind = event.get("type")
-        if kind == "error":
-            _event_error(event)
-        item_id = event.get("item_id")
-        if kind == "conversation.item.input_audio_transcription.delta" and isinstance(item_id, str):
-            deltas.setdefault(item_id, []).extend(event.get("logprobs") or [])
-        elif kind == "conversation.item.input_audio_transcription.completed" and isinstance(item_id, str):
-            results[item_id] = (event.get("transcript"), event.get("logprobs") or deltas.get(item_id, []))
-        elif kind == "conversation.item.input_audio_transcription.failed" and isinstance(item_id, str):
-            results[item_id] = ("", [])
-        elif kind == "input_audio_buffer.committed":
-            committed_id = item_id
-            if not isinstance(committed_id, str) or not committed_id:
-                raise APIError("OpenAI did not acknowledge the voice recording.")
-
-    if committed_id in results:
-        transcript, logprobs = results[committed_id]
-        if _uncertain(transcript, logprobs):
-            return _fallback(context), transcript.strip() if isinstance(transcript, str) else "", True
-
-    stream.send({"type": "response.create", "response": {
-        "output_modalities": ["text"], "tool_choice": {"type": "function", "name": FUNCTION},
-    }})
+    transcript = ""
     response = None
-    while response is None or committed_id not in results:
-        try:
+    try:
+        while response is None or not transcript:
             event = stream.receive()
-        except TimeoutError:
-            if response is not None:
-                return _fallback(context), "", True
+            kind = event.get("type")
+            if kind == "error":
+                _event_error(event.get("error"))
+
+            item_id = event.get("item_id")
+            first_commit = kind == "input_audio_buffer.committed" and committed_id is None
+            if first_commit:
+                if not isinstance(item_id, str) or not item_id:
+                    raise APIError("OpenAI did not acknowledge the voice recording.")
+                committed_id = item_id
+            elif isinstance(item_id, str) and kind == "conversation.item.input_audio_transcription.delta":
+                scores = event.get("logprobs")
+                if isinstance(scores, list):
+                    deltas.setdefault(item_id, []).extend(scores)
+            elif isinstance(item_id, str) and kind in (
+                    "conversation.item.input_audio_transcription.completed",
+                    "conversation.item.input_audio_transcription.failed"):
+                results[item_id] = event
+            elif kind == "response.done" and committed_id is not None:
+                response = _parse_response(event.get("response"))
+
+            if committed_id is not None and committed_id in results:
+                recognition = results.pop(committed_id)
+                if recognition["type"].endswith(".failed"):
+                    _event_error(recognition.get("error"), transcription=True)
+                words = recognition.get("transcript")
+                transcript = words.strip() if isinstance(words, str) else ""
+                scores = recognition.get("logprobs") or deltas.pop(committed_id, [])
+                if not transcript:
+                    raise _UncertainRecognition("transcript_empty")
+                if _uncertain(transcript, scores):
+                    raise _UncertainRecognition("transcript_low_confidence", transcript)
+
+            if first_commit:
+                stream.send({"type": "response.create", "response": {
+                    "output_modalities": ["text"], "tool_choice": {"type": "function", "name": FUNCTION},
+                }})
+    except (RealtimeError, OSError, EOFError) as error:
+        if isinstance(error, TimeoutError) and response is not None and not transcript:
+            raise _UncertainRecognition("transcript_timeout") from None
+        failure = _connection_error(error)
+        if isinstance(failure, _RetryableVoiceError):
+            failure.transcript = transcript
+        raise failure from None
+    except _RetryableVoiceError as error:
+        error.transcript = transcript
+        raise
+    return response, transcript, False
+
+
+def _voice_attempt(key, model, timeout, pcm, context, image):
+    try:
+        with RealtimeSocket(key, model, timeout) as stream:
+            return _voice_session(stream, pcm, context, image)
+    except (RealtimeError, OSError, EOFError) as error:
+        raise _connection_error(error) from None
+    except (ValueError, TypeError, KeyError, AttributeError, struct.error):
+        raise APIError("Could not receive an OpenAI voice response.") from None
+
+
+def _attempt_turn(key, model, timeout, deadline, pcm, context, image):
+    earlier = ""
+    recognition_issue = False
+    last_error = None
+    for attempt in (1, 2):
+        started = time.monotonic()
+        remaining = deadline - started
+        if remaining <= 0 or attempt == 2 and remaining < min(MIN_RETRY_SECONDS, timeout):
+            break
+        reason = "internal_error"
+        try:
+            result = _voice_attempt(key, model, min(timeout, ATTEMPT_SECONDS, remaining),
+                                    pcm, context, image)
+        except (_UncertainRecognition, _RetryableVoiceError) as error:
+            reason = error.reason
+            if isinstance(error, _UncertainRecognition):
+                recognition_issue = True
+            if error.transcript and not earlier:
+                earlier = error.transcript
+            last_error = error
+        except APIError as error:
+            reason = "upstream_blocked" if error.blocked else "upstream_rejected"
             raise
-        kind = event.get("type")
-        if kind == "error":
-            _event_error(event)
-        item_id = event.get("item_id")
-        if kind == "conversation.item.input_audio_transcription.delta" and isinstance(item_id, str):
-            deltas.setdefault(item_id, []).extend(event.get("logprobs") or [])
-        elif kind == "conversation.item.input_audio_transcription.completed" and isinstance(item_id, str):
-            results[item_id] = (event.get("transcript"), event.get("logprobs") or deltas.get(item_id, []))
-        elif kind == "conversation.item.input_audio_transcription.failed" and item_id == committed_id:
-            return _fallback(context), "", True
-        elif kind == "response.done":
-            response = _parse_response(event.get("response"))
-    transcript, logprobs = results[committed_id]
-    if _uncertain(transcript, logprobs):
-        return _fallback(context), transcript.strip() if isinstance(transcript, str) else "", True
-    return response, transcript.strip(), False
+        else:
+            if _reference_conflict(earlier, result[1]):
+                reason = "transcript_reference_conflict"
+                return _fallback(context), "", True
+            reason = "ok"
+            return result
+        finally:
+            LOG.info("voice_attempt attempt=%d reason=%s elapsed_ms=%d",
+                     attempt, reason, round((time.monotonic() - started) * 1000))
+
+    if recognition_issue:
+        return _fallback(context), earlier, True
+    if last_error is None:
+        last_error = APIError("OpenAI voice timed out.")
+    raise last_error
 
 
 def coordinate_voice(key, wav_bytes, context, image=None,
@@ -294,18 +441,36 @@ def coordinate_voice(key, wav_bytes, context, image=None,
     if image is not None and (not isinstance(image, bytes) or len(image) > MAX_IMAGE_BYTES
                               or not image.startswith(b"\x89PNG\r\n\x1a\n")):
         raise APIError("The lesson slide image must be PNG.")
-    if not isinstance(model, str) or not model or not isinstance(timeout, (int, float)) or timeout <= 0:
+    if (not isinstance(model, str) or not model.strip()
+            or type(timeout) not in (int, float) or not 0 < timeout < float("inf")):
         raise APIError("The voice configuration is invalid.")
+    started = time.monotonic()
+    deadline = started + min(timeout, MAX_VOICE_SECONDS / 2) * 2
     pcm = _pcm_24k(wav_bytes)
+    if not any(pcm):
+        LOG.info("voice_attempt attempt=0 reason=silent_audio elapsed_ms=%d",
+                 round((time.monotonic() - started) * 1000))
+        return _fallback(context), "", True
+
+    # DNS resolution and buffered socket reads can outlast the socket's timeout.
+    # Bound the HTTP handler's wait even if a transport operation is still unwinding.
+    finished = Queue(maxsize=1)
+
+    def run():
+        try:
+            result = _attempt_turn(key, model, timeout, deadline, pcm, context, image)
+        except Exception as error:
+            finished.put((None, error))
+        else:
+            finished.put((result, None))
+
+    Thread(target=run, daemon=True).start()
     try:
-        with RealtimeSocket(key, model, timeout) as stream:
-            return _voice_session(stream, pcm, context, image)
-    except APIError:
-        raise
-    except RealtimeError as error:
-        message = status_message("voice", error.status) if error.status else "OpenAI voice connection failed."
-        raise APIError(message, blocked=error.status in (401, 403, 429)) from None
-    except TimeoutError:
+        result, error = finished.get(timeout=max(0, deadline - time.monotonic()))
+    except Empty:
+        LOG.info("voice_deadline reason=timeout elapsed_ms=%d",
+                 round((time.monotonic() - started) * 1000))
         raise APIError("OpenAI voice timed out.") from None
-    except (OSError, EOFError, ValueError, TypeError, KeyError, struct.error):
-        raise APIError("Could not receive an OpenAI voice response.") from None
+    if error is not None:
+        raise error
+    return result

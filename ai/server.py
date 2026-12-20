@@ -5,18 +5,24 @@ import hmac
 import http.server
 import io
 import json
+import logging
 import math
 import os
 import struct
 import threading
+import time
 import wave
 
-from dialogue import (ACTORS, SLIDE_INSTRUCTIONS, SLIDE_SCHEMA, TURN_INSTRUCTIONS,
-                      TURN_SCHEMA, one_phrase, turn_result, unrecognized_result)
+from coach import CoachInputError, coach_response
+from line_feedback import LineFeedbackInputError, line_feedback
+from dialogue import (ACTORS, QUESTION_INSTRUCTIONS, QUESTION_SCHEMA, SLIDE_INSTRUCTIONS,
+                      SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA, actor_for_context,
+                      allowed_actions, one_phrase, turn_result, unrecognized_result)
 from openai_client import APIError, OpenAIClient
 
 
 LOCAL_HOST = "127.0.0.1"
+LOG = logging.getLogger("teach_aloud")
 MAX_REQUEST = 8 * 1024 * 1024
 MAX_CONTEXT = 32 * 1024
 MAX_IMAGE = 3 * 1024 * 1024
@@ -29,6 +35,10 @@ class RequestError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+class ClientGone(Exception):
+    """The game stopped a live voice. Do not retry upstream or send a second reply."""
 
 
 def invalid_json_number(_):
@@ -83,7 +93,32 @@ class Lesson:
     def __init__(self, api):
         self.api = api
 
+    def _checked_plan(self, data, transcript, context, image, started):
+        response = turn_result(data, transcript, context)
+        # A proposed plan can have a malformed ID even when the utterance was
+        # transcribed perfectly. Repair the plan once, before executing anything.
+        if (response["actions"] or response["speech"] != "Can you show me?"
+                or not data.get("actions") or allowed_actions(data["actions"], context)
+                or time.monotonic() - started > 24):
+            return response
+        LOG.info("stage=plan retry=1 reason=invalid_reference")
+        instructions = TURN_INSTRUCTIONS + """
+The previous plan used an invalid object or destination. Read only the teacher's
+request and the scene again. Return a complete new plan using exact IDs. Never
+put an object in the target field of take. A two-step order requires both steps.
+If you cannot identify a reference, ask a clarifying question with no actions.
+"""
+        payload = json.dumps({"teacher_text": transcript, "scene": context}, ensure_ascii=False)
+        try:
+            proposal = self.api.structured_response("pupil_turn", instructions, TURN_SCHEMA, payload, image)
+        except APIError as error:
+            if error.blocked:
+                raise
+            return response
+        return turn_result(proposal, transcript, context)
+
     def turn(self, body):
+        started = time.monotonic()
         context = body.get("context")
         if not isinstance(context, dict):
             raise RequestError("Context must be a JSON object.")
@@ -104,14 +139,31 @@ class Lesson:
             data, transcript, uncertain = self.api.voice_turn(wav_bytes, context, image)
             if uncertain or not transcript or len(transcript) > MAX_INPUT_CHARS:
                 return unrecognized_result(transcript[:MAX_INPUT_CHARS], context)
-            return turn_result(data, transcript, context)
+            return self._checked_plan(data, transcript, context, image, started)
         model_input = json.dumps({"teacher_text": transcript, "scene": context}, ensure_ascii=False)
+        if context.get("request_kind") == "student_question":
+            # Q is a UI operation, not a teacher sentence that can be answered "Okay".
+            result = self.api.structured_response("student_question", QUESTION_INSTRUCTIONS,
+                                                  QUESTION_SCHEMA, model_input, image)
+            question = one_phrase(result.get("question"), "")
+            if not question.endswith("?") or len(question.split()) < 2:
+                question = "What are we building today?"
+            return {"ok": True, "actor": actor_for_context(context), "actions": [],
+                    "speech": question, "transcript": "", "uncertain": False}
         data = self.api.structured_response("pupil_turn", TURN_INSTRUCTIONS,
                                             TURN_SCHEMA, model_input, image)
-        return turn_result(data, transcript, context)
+        return self._checked_plan(data, transcript, context, image, started)
 
-    def speak(self, body):
-        text, actor, speed = body.get("text"), body.get("actor"), body.get("speed", 0.7)
+    def coach(self, body):
+        try:
+            if body.get("mode") == "line":
+                return line_feedback(self.api, body)
+            return coach_response(self.api, body)
+        except (CoachInputError, LineFeedbackInputError) as error:
+            raise RequestError("Invalid lesson or coaching context.") from error
+
+    def speak(self, body, on_audio=None):
+        text, actor, speed = body.get("text"), body.get("actor"), body.get("speed", 1.0)
         phrase = one_phrase(text, "")
         if not phrase or phrase != " ".join(text.split()):
             raise RequestError("Provide one short phrase of at most 12 words.")
@@ -119,6 +171,9 @@ class Lesson:
             raise RequestError("Actor must be leo or max.")
         if type(speed) not in (int, float) or not math.isfinite(speed) or not 0.25 <= speed <= 1.5:
             raise RequestError("Speed must be between 0.25 and 1.5.")
+        if on_audio is not None:
+            self.api.speak(phrase, actor, speed, on_audio=on_audio)
+            return {"ok": True}
         audio = self.api.speak(phrase, actor, speed)
         return {"ok": True, "audio": base64.b64encode(audio).decode("ascii")}
 
@@ -153,13 +208,17 @@ class LessonServer(http.server.ThreadingHTTPServer):
             "/turn": self.lesson.turn,
             "/speak": self.lesson.speak,
             "/slide": self.lesson.slide,
+            "/coach": self.lesson.coach,
         }
         self.cloud_slot = threading.Lock()
+        self.coach_slot = threading.Lock()
+        self.feedback_slot = threading.Lock()
         super().__init__((LOCAL_HOST, port), LessonHandler)
 
     def health(self):
         return {"ok": True, "has_key": self.api.has_key, "mode": "cloud",
                 "cloud_status": self.cloud_status, "source": "cloud",
+                "speech_stream": True, "coach": True, "line_feedback": True,
                 "blocked": self.blocked, "error": self.cloud_error}
 
     def invoke(self, operation, body):
@@ -169,11 +228,12 @@ class LessonServer(http.server.ThreadingHTTPServer):
         try:
             result = operation(body)
         except APIError as error:
-            self.cloud_status = "unavailable"
-            self.cloud_error = str(error)
-            self.blocked = error.blocked
+            if error.blocked or (not self.blocked and operation != self.lesson.coach):
+                self.cloud_status = "unavailable"
+                self.cloud_error = str(error)
+                self.blocked = error.blocked
             raise
-        if getattr(self.api, "successes", 0) > before:
+        if not self.blocked and getattr(self.api, "successes", 0) > before:
             self.cloud_status = "available"
             self.cloud_error = ""
         return {**result, "source": "cloud"}
@@ -185,6 +245,7 @@ class LessonServer(http.server.ThreadingHTTPServer):
 
 class LessonHandler(http.server.BaseHTTPRequestHandler):
     timeout = 8
+    protocol_version = "HTTP/1.1"
     server_version = "TeachAloud"
     sys_version = ""
 
@@ -192,6 +253,7 @@ class LessonHandler(http.server.BaseHTTPRequestHandler):
         return
 
     def _reply(self, status, result):
+        self.close_connection = True
         encoded = json.dumps(result, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -205,7 +267,45 @@ class LessonHandler(http.server.BaseHTTPRequestHandler):
             pass
 
     def _error(self, status, message):
-        self._reply(status, {"ok": False, "error": message})
+        if getattr(self, "_streaming", False):
+            self._stream_end({"type": "error", "error": message, "blocked": self.server.blocked})
+        else:
+            self._reply(status, {"ok": False, "error": message, "blocked": self.server.blocked})
+
+    def _chunk(self, event):
+        row = json.dumps(event, separators=(",", ":"), ensure_ascii=True).encode("ascii") + b"\n"
+        try:
+            self.wfile.write(b"%X\r\n" % len(row) + row + b"\r\n")
+            self.wfile.flush()
+        except OSError as error:
+            raise ClientGone from error
+
+    def _audio(self, pcm):
+        if not self._streaming:
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Cache-Control", "no-store, no-transform")
+            self.send_header("Connection", "close")
+            try:
+                self.end_headers()
+            except OSError as error:
+                raise ClientGone from error
+            self._streaming = True
+            self._chunk({"type": "start", "source": "cloud", "rate": 24000})
+        for offset in range(0, len(pcm), 9600):
+            delta = base64.b64encode(pcm[offset:offset + 9600]).decode("ascii")
+            self._chunk({"type": "audio", "delta": delta})
+
+    def _stream_end(self, event):
+        try:
+            self._chunk(event)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (ClientGone, OSError):
+            pass
 
     def _authorized(self):
         if self.client_address[0] != LOCAL_HOST or "Origin" in self.headers:
@@ -257,24 +357,47 @@ class LessonHandler(http.server.BaseHTTPRequestHandler):
         if operation is None:
             self._error(404, "Unknown endpoint.")
             return
+        self._streaming = False
+        start = time.monotonic()
+        status = "failure"
         try:
             body = self._body()
-            if not self.server.cloud_slot.acquire(blocking=False):
-                raise RequestError("The game voice service is busy. Please try again.", 429)
+            stream = self.path == "/speak" and body.get("stream") is True
+            if stream:
+                operation = lambda payload: self.server.lesson.speak(payload, on_audio=self._audio)
+            slot = self.server.cloud_slot
+            if self.path == "/coach":
+                slot = self.server.feedback_slot if body.get("mode") == "line" else self.server.coach_slot
+            if not slot.acquire(timeout=0.25):
+                raise RequestError("The game voice service is busy. Please try again.", 409)
             try:
                 result = self.server.invoke(operation, body)
             finally:
-                self.server.cloud_slot.release()
-            self._reply(200, result)
+                slot.release()
+            if stream:
+                if not self._streaming:
+                    raise APIError("No speech audio was received.")
+                self._stream_end({"type": "done"})
+            else:
+                self._reply(200, result)
+            status = "uncertain" if result.get("uncertain") else "ok"
         except RequestError as error:
+            status = "client_%d" % error.status
             self._error(error.status, str(error))
         except APIError as error:
+            status = "blocked" if error.blocked else "upstream_error"
             self._error(502, str(error))
+        except ClientGone:
+            status = "interrupted"
         except Exception:
             self._error(500, "The game voice service could not process the request.")
+        finally:
+            LOG.info("route=%s result=%s duration_ms=%d", self.path, status,
+                     (time.monotonic() - start) * 1000)
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
     parser = argparse.ArgumentParser(description="Teach Aloud voice and dialogue service")
     parser.add_argument("--port", type=int, required=True)
     args = parser.parse_args()

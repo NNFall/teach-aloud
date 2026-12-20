@@ -12,8 +12,10 @@ python3 ai/server.py --port 8800
 ```
 
 The backend binds to `127.0.0.1`. Serve its routes through your HTTPS reverse
-proxy, forwarding the `X-Leo-Token` header. The backend accepts one active
-OpenAI request at a time. Run it under the server's process supervisor.
+proxy, forwarding the `X-Leo-Token` header. Allow all five routes below and
+disable proxy buffering for streamed speech. Run the backend under the server's
+process supervisor. Classroom turns, private hints or reviews, and automatic phrase checks
+each have an independent request slot.
 
 ## HTTP contract
 
@@ -21,15 +23,25 @@ Every request uses `X-Leo-Token`. Send POST bodies as `application/json`.
 
 | Route | Request | Successful response |
 |---|---|---|
-| `GET /health` | None | `{ok, has_key, mode, source, cloud_status, blocked, error}` |
+| `GET /health` | None | `{ok, has_key, mode, source, cloud_status, blocked, error, speech_stream, coach, line_feedback}` |
 | `POST /turn` | `{audio, context, slide_image?}` or `{text, context, slide_image?}` | `{ok, actor, speech, actions, transcript, uncertain, source}` |
-| `POST /speak` | `{text, actor, speed}` | `{ok, audio, source}` |
+| `POST /speak` | `{text, actor, speed, stream?}` | `{ok, audio, source}` or NDJSON |
 | `POST /slide` | `{image}` | `{ok, description, question, source}` |
+| `POST /coach` | `{mode, lesson, words, turns, scene}` | Hint or review fields, without classroom actions |
+| `POST /coach` | `{mode:"line", text, lesson, turns, scene}` | `{ok, source, mode, original, correction, advice, changed, skip?}` |
 
 Audio uses base64 WAV PCM16. A recorded turn supports mono or stereo at
 8–48 kHz, for up to 30 seconds. Audio returned by `/speak` is mono at 24 kHz.
 Image fields use base64 PNG. The actor is `leo` or `max` and each action
-contains `verb`, `object` and `target`. The server defaults to a speech speed of 0.7. The game requests 0.62 for listening practice. Leo uses the cedar voice and Max uses ash. Replaying a reply reuses the captured sound without a new server request.
+contains `verb`, `object` and `target`. The default speed is 1.0, with a
+range of 0.25 to 1.5. Leo uses Echo and Max uses Ballad. Replaying a reply
+uses the captured sound in memory without a new server request.
+
+With `stream: true`, the response is `application/x-ndjson`. A `start` event
+with `source: "cloud"` and `rate: 24000` precedes `audio` events. Each
+`delta` is a base64 chunk of mono signed 16-bit little-endian PCM. A `done`
+event indicates completion. Discard incomplete audio on `error` or premature
+disconnect. The default non-streaming response is a base64 WAV.
 
 The game sends a completed microphone recording after the user releases the
 push-to-talk button. The backend submits it to OpenAI Realtime via the official
@@ -37,6 +49,28 @@ WebSocket with automatic turn detection disabled. Realtime returns a function
 tool result containing the pupil's intended actions and reply. The game checks
 and executes those actions. Realtime synthesizes the verified short reply.
 Typed turns and individual slide analysis use the official OpenAI Responses API.
+An uncertain recording or a transient connection failure can trigger one
+additional recognition attempt on the same recording. Conflicting recognition
+of a pupil name or object color prevents actions.
+
+The classroom context can include up to two `practice_words`.
+`request_kind: "student_question"` prompts the selected pupil to ask the
+teacher a question about the current exercise. The separate text coach
+uses Responses on demand. A hint returns `clue` and `words`. A review
+returns `praise`, `example`, `correction` and `advice`. Only reliable
+teacher turns can supply correction examples. The game sends up to 12 recent
+turns, selected vocabulary and brief scene facts to the coach. Audio, slide
+images and the complete vocabulary file stay out of coaching requests.
+With automatic feedback enabled, the client can also submit a short accepted
+teacher turn (340 characters or fewer) with up to four previous turns.
+A separate Responses call checks the sentence after conservative disfluency
+cleanup. The client ignores stale results and responses marked `skip`.
+A pupil never receives the private corrections or the review.
+The client can retry once when connection setup fails or the classroom slot
+is busy. When the cloud proposes an invalid reference, the server can request
+one corrected plan before the game executes any step.
+Server application logs record timing and outcome codes without raw speech
+or dialogue. The game stores its own lesson history on the player's device.
 
 `/health` reports backend state without contacting OpenAI. The possible
 `cloud_status` values are `unchecked`, `available`, `unavailable` and

@@ -27,23 +27,33 @@ To make the Windows executable, install the matching Godot 4.8 export templates 
 .\tools\build.ps1 -GodotConsoleExe (Get-Command godot -CommandType Application).Source
 ```
 
-Use **WASD** and the mouse to move and look, **E** to interact, and **Tab** to choose Leo or Max. Once connected, hold **Space** or the on-screen talk button to speak; press **Enter** if you prefer typing. Pupils speak without showing their reply text by default. **J** globally replays the last fully heard reply from either pupil in its original voice, without sending another request or repeating its action. **K** shows or hides that reply's text. Turn on automatic subtitles in settings if you want every new spoken reply displayed. If speech is unavailable, the reply appears as text automatically. **C** releases or recaptures the cursor for mouse controls; release it to hold the on-screen talk button with the mouse. Press **Q** to give the selected pupil the floor, **H** for a hint, and **Esc** for settings and audio devices. [Full controls and setup in Russian](docs/ru.md)
+## Teach a two-turn lesson
+
+1. Press **L** once for a short introduction, **Tab** to pick Leo or Max and **V** for up to two optional vocabulary targets. Hold **Space** while talking, or use **Enter** to type. Wait for the pupil to reply.
+2. Say the second line in your own words. **H** opens a private hint on request. **B** reviews your attempts and **V** lets you try the same short scene again. The word counter checks for use, without judging mastery.
+3. **Q** invites the selected pupil to ask a question. Moving the cursor does not switch pupils. **J** replays the last completed recording without a new request or action. **K** reveals or hides the pupil's text. Subtitles are off by default. If speech fails the reply is shown as text.
+4. Use **WASD** and the mouse to move. A green **E** and corner marks show what you can pick up. Press **E** to interact, select a nearby pupil with empty hands, or give them an object you're carrying. Left-click to point. **C** frees or recaptures the cursor.
+
+The personal feedback card is enabled by default. It shows your latest short phrase with simple hesitations removed. Red marks words to change. Green marks additions and replacements. This text-only check runs separately from spoken replies and can be disabled under **Esc → Настройки → Разбор моих фраз**. It does not evaluate pronunciation. Speech recognition and suggested edits can be wrong.
+
+Leo uses Echo and Max uses Ballad. Set a speed from **0.25×** to **1.5×**. The default is **1.0×**. A new speed takes effect with the next synthesized reply. Replays always use the speed of the original recording.
 
 ## Present and review
 
 - Press **P** to show the included three-slide robotics lesson and use **← / →** or **Page Up / Page Down** to change pages. Both classroom displays follow the same slide. On a new slide, press **Q** to invite the selected pupil to ask a question about it.
+- The **Первый урок** guide is open by default and presents seven steps in Russian. Press **G** to collapse or expand it; `[` and `]` move back or forward through the steps. **L** cycles through the main lesson and three mini-lessons, restarting the selected lesson. **V** optionally selects up to two topic words from D24, or built-in lesson words when there are no matches; **B** requests a text review of the current lesson and sends only the task, selected words, brief scene details and up to 12 recent text turns. After the guide, continue with an open-ended lesson. [Full controls and setup in Russian](docs/ru.md)
 - Press **I** to select one or more personal slides. PNG, JPEG and WebP open directly. PDF and PPTX use a local converter. Imported decks are kept in the application's local data. [Presentation setup](tools/PRESENTATION.md)
-- Open **История разговора** from the pause menu for a recap of this lesson. Independent attempts, attempts after a hint and unrecognised voice turns have separate counts. You can optionally load a D24 CSV and review vocabulary matches from this lesson. The dictionary stays in the running application's memory.
+- Open **История занятия** from the pause menu for a recap of this lesson. Independent attempts, attempts after a hint and unrecognised voice turns have separate counts. You can optionally load a D24 CSV for local matching with scene vocabulary. The full CSV is not sent to the server; at most two selected task words can be included in a practice request.
 
 ## Connect to a game server
 
 Deploy the Teach Aloud backend on your VPS and give the Windows client its HTTPS URL and session token. Set `TEACH_ALOUD_SERVER_URL` and `TEACH_ALOUD_SESSION_TOKEN` in the environment that starts the game, or put `url` and `token` in `user://connection.json` in the game's per-user data folder. [Server setup](ai/README.md)
 
-The backend uses official OpenAI Realtime for spoken turns and synthetic replies, and the OpenAI Responses API for typed turns and slide analysis. When you send a turn, the game can include recent dialogue and the relevant classroom state. It sends the current slide image only on request, such as when you ask for a question about a new slide. Keep the OpenAI API key on the server. Keep server addresses, session tokens and private lesson material out of public commits.
+The backend uses official OpenAI Realtime for spoken turns and synthesized replies, with audio streaming enabled, and the OpenAI Responses API for typed turns, private coaching and slide analysis. When you send a turn, the game can include recent dialogue and the relevant classroom state. It sends the current slide image only on request, such as when you ask for a question about a new slide. Keep the OpenAI API key on the server. Keep server addresses, session tokens and private lesson material out of public commits.
 
 ## Prototype scope
 
-The room supports a fixed set of interactive objects and pupil actions. Pupils can ask for clarification when an instruction leaves a choice open, and the game checks actions against the scene. The presentation importer preserves slide proportions and renders static pages. Speech recognition and generated dialogue can make mistakes. Pupil replies require a working connection to the deployed service.
+The room supports a fixed set of interactive objects and pupil actions. Pupils can ask for clarification when an instruction leaves a choice open, and the game checks actions against the scene. The presentation importer preserves slide proportions and renders static pages. Speech recognition and generated dialogue can make mistakes. If a phrase is still unrecognised after one automatic recheck of the recording, try saying it again more briefly or type it with **Enter**; recognition is not guaranteed. Pupil replies require a working connection to the deployed service.
 
 ## Checks
 
@@ -53,7 +63,14 @@ After importing the project assets, run the navigation, gesture and lesson check
 & godot --headless --path game --fixed-fps 60 --script ../tests/navigation.gd
 & godot --headless --path game --fixed-fps 60 --script ../tests/gestures.gd -- --no-service
 & godot --headless --path game --fixed-fps 60 --script ../tests/lesson.gd -- --no-service
-& godot --headless --audio-driver Dummy --path game --script ../tests/voice.gd
+& godot --headless --path game --fixed-fps 60 --script ../tests/gait.gd
+foreach ($test in 'guide', 'highlight', 'listening', 'line_card', 'line_feedback') {
+    & godot --headless --audio-driver Dummy --path game --script "../tests/$test.gd" -- --no-service
+}
+foreach ($test in 'voice', 'stream', 'coach') {
+    & godot --headless --audio-driver Dummy --path game --script "../tests/$test.gd"
+}
+python -B -m unittest discover -s qa/ai
 ```
 
 [What the navigation suite covers](tests/NAVIGATION.md)

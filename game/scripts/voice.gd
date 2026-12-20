@@ -7,8 +7,12 @@ signal analysis_received(data: Dictionary)
 signal speech_started(actor: String)
 signal speech_ended(actor: String)
 signal failed(kind: String, message: String)
+signal retrying(kind: String, attempt: int)
 signal audio_devices_changed(inputs: PackedStringArray, outputs: PackedStringArray)
 
+const SPEECH_STREAM := preload("res://scripts/speech_stream.gd")
+const SPEECH_RETRY_DELAY_MS: int = 350
+const OPERATION_RETRY_DELAY_MS: int = 450
 const MAX_RECORD_SECONDS: float = 30.0
 const MIN_RECORD_SECONDS: float = 0.20
 const MAX_IMAGE_CHARS: int = 4194304
@@ -23,6 +27,7 @@ var busy: bool = false
 var can_record: bool = false
 var can_speak: bool = false
 var can_dialogue: bool = false
+var line_feedback_available: bool = false
 var cloud_status: String = "unchecked"
 var active_backend: String = "cloud"
 
@@ -49,7 +54,18 @@ var _input_device: String = DEFAULT_DEVICE
 var _output_device: String = DEFAULT_DEVICE
 var _capture_no_frames: float = 0.0
 var _operation_kind: String = ""
+var _operation_endpoint: String = ""
+var _operation_json: String = ""
+var _operation_timeout: float = 0.0
+var _operation_retried: bool = false
+var _operation_retry_at: int = 0
 var _speech_actor: String = ""
+var _speech_stream_available: bool = false
+var _speech_uses_stream: bool = false
+var _speech_stream: SPEECH_STREAM
+var _speech_payload: Dictionary = {}
+var _speech_attempt: int = 0
+var _speech_retry_at: int = 0
 var _playing_actor: String = ""
 var _playing_replay: bool = false
 var _last_spoken_actor: String = ""
@@ -148,12 +164,7 @@ func _ensure_io() -> void:
 		_health_request.max_redirects = 0
 		add_child(_health_request)
 		_health_request.request_completed.connect(_on_health_completed)
-	if _operation_request == null:
-		_operation_request = HTTPRequest.new()
-		_operation_request.max_redirects = 0
-		_operation_request.body_size_limit = 16777216
-		add_child(_operation_request)
-		_operation_request.request_completed.connect(_on_operation_completed)
+	_ensure_operation_request()
 	if _speech_player == null:
 		_speech_player = AudioStreamPlayer.new()
 		add_child(_speech_player)
@@ -178,6 +189,16 @@ func _ensure_io() -> void:
 	_mic_player.stream = AudioStreamMicrophone.new()
 	add_child(_mic_player)
 	_capture_ready = true
+
+
+func _ensure_operation_request() -> void:
+	if _operation_request != null:
+		return
+	_operation_request = HTTPRequest.new()
+	_operation_request.max_redirects = 0
+	_operation_request.body_size_limit = 16777216
+	add_child(_operation_request)
+	_operation_request.request_completed.connect(_on_operation_completed)
 
 
 func get_audio_devices() -> Dictionary:
@@ -269,6 +290,8 @@ func _process(delta: float) -> void:
 	if _devices_elapsed >= DEVICE_INTERVAL:
 		_devices_elapsed = 0.0
 		_check_devices()
+	_process_speech()
+	_process_operation_retry()
 	if _base_url.is_empty() or _blocked:
 		return
 	_health_elapsed += delta
@@ -322,6 +345,8 @@ func _on_health_completed(result: int, code: int, _headers_received: PackedStrin
 	if bool(data.get("blocked", false)):
 		_block_service(_safe_server_error(code, data))
 		return
+	_speech_stream_available = data.get("speech_stream", false) == true
+	line_feedback_available = data.get("line_feedback", false) == true
 	if cloud_status == "available":
 		_report_availability(true, "OpenAI подключён; доступ подтверждён ответом.")
 	elif cloud_status == "unavailable":
@@ -336,6 +361,13 @@ func _block_service(message: String) -> void:
 	if recording:
 		cancel_recording()
 		failed.emit("mic", message)
+	var denied_kind: String = _operation_kind
+	if denied_kind in ["turn", "slide"]:
+		_cancel_operation()
+		failed.emit(denied_kind, message)
+	elif denied_kind == "speak" and not _discard_speech:
+		failed.emit("speak", message)
+		stop_audio()
 	var had_pending_turn: bool = not _pending_turn.is_empty()
 	_pending_turn.clear()
 	_report_availability(false, message)
@@ -491,11 +523,11 @@ func _submit_or_queue_turn(body: Dictionary) -> void:
 	_post("turn", "/turn", body, _turn_timeout)
 
 
-func speak(actor: String, text: String, speed: float) -> void:
+func speak(actor: String, text: String, speed: float = 1.0) -> void:
 	stop_audio()
-	if text.strip_edges().is_empty() or recording:
+	if actor.is_empty() or text.strip_edges().is_empty() or recording:
 		return
-	if not connected:
+	if not connected or _closing or _blocked:
 		failed.emit("speak", "Озвучивание недоступно. Реплика показана текстом.")
 		return
 	if busy:
@@ -503,15 +535,84 @@ func speak(actor: String, text: String, speed: float) -> void:
 		return
 	_speech_actor = actor
 	_discard_speech = false
-	var slow_speed: float = clampf(speed, 0.25, 0.85)
-	_post("speak", "/speak", {"actor": actor, "text": text, "speed": slow_speed}, _speech_timeout)
+	_speech_uses_stream = _speech_stream_available
+	_speech_payload = {"actor": actor, "text": text, "speed": clampf(speed, 0.25, 1.5)}
+	if _speech_uses_stream:
+		_speech_payload["stream"] = true
+	_start_speech_request()
+
+
+func _start_speech_request() -> void:
+	_speech_retry_at = 0
+	if _speech_uses_stream:
+		_operation_kind = "speak"
+		busy = true
+		_speech_stream = SPEECH_STREAM.new()
+		_speech_stream.request(_base_url, _headers(true), _speech_payload, _speech_timeout)
+	else:
+		_post("speak", "/speak", _speech_payload, _speech_timeout)
+
+
+func _process_speech() -> void:
+	if _speech_retry_at != 0 and Time.get_ticks_msec() >= _speech_retry_at:
+		if _blocked or not connected:
+			_on_speech_failure(0, null, HTTPRequest.RESULT_CONNECTION_ERROR)
+			return
+		_start_speech_request()
+
+	var stream: SPEECH_STREAM = _speech_stream
+	if stream == null:
+		return
+	stream.poll()
+	if stream.finished and not stream.succeeded:
+		_on_speech_failure(stream.response_code, stream.error_data, stream.result, stream.source_mismatch)
+		return
+	if _playing_actor.is_empty():
+		if not stream.ready_to_play():
+			return
+		if not stream.start_playback(_speech_player):
+			_on_speech_failure(200, null, HTTPRequest.RESULT_REQUEST_FAILED)
+			return
+		_playing_actor = _speech_actor
+		speech_started.emit(_playing_actor)
+		return
+	stream.pump_audio()
+	if stream.drained():
+		_last_spoken_actor = _playing_actor
+		_last_spoken_audio = stream.replay_audio()
+		_reset_speech_request()
+		_end_playback()
+		_confirm_cloud_response()
+
+
+func _reset_speech_request() -> void:
+	if _speech_stream != null:
+		_speech_stream.close()
+		_speech_stream = null
+	_speech_actor = ""
+	_speech_payload.clear()
+	_speech_uses_stream = false
+	_speech_retry_at = 0
+	_speech_attempt = 0
+	_discard_speech = false
+	if _operation_kind == "speak":
+		_reset_operation()
 
 
 func stop_audio() -> void:
 	if _operation_kind == "speak":
-		_discard_speech = true
+		if _speech_stream != null or _speech_retry_at != 0:
+			_reset_speech_request()
+		else:
+			# The shared legacy HTTP request can still return before a queued turn.
+			_discard_speech = true
+	_end_playback()
+
+
+func _end_playback() -> void:
 	if not _playing_actor.is_empty():
 		_speech_player.stop()
+		_speech_player.remove_meta("streamed_speech")
 		var actor: String = _playing_actor
 		_playing_actor = ""
 		_playing_replay = false
@@ -519,6 +620,8 @@ func stop_audio() -> void:
 
 
 func _on_speech_finished() -> void:
+	if _speech_stream != null:
+		return
 	var actor: String = _playing_actor
 	var replaying: bool = _playing_replay
 	_playing_actor = ""
@@ -542,11 +645,17 @@ func current_speaker() -> String:
 	return _playing_actor
 
 
+func speech_player(actor: String) -> AudioStreamPlayer:
+	return _speech_player if not actor.is_empty() and actor == _playing_actor else null
+
+
 func is_replay() -> bool:
 	return _playing_replay
 
 
 func speech_length() -> float:
+	if _speech_stream != null:
+		return _speech_stream.length()
 	return _speech_player.stream.get_length() if _speech_player != null and _speech_player.stream != null else 0.0
 
 
@@ -574,53 +683,101 @@ func analyze_slide(image: String, index: int) -> void:
 
 func _post(kind: String, endpoint: String, body: Dictionary, timeout: float) -> void:
 	if _closing or _blocked or not connected:
+		if kind == "speak":
+			_reset_speech_request()
 		failed.emit(kind, "Сервер ИИ недоступен. Проверьте подключение.")
 		return
 	_operation_kind = kind
+	_operation_endpoint = endpoint
+	_operation_json = JSON.stringify(body)
+	_operation_timeout = timeout
+	_operation_retried = false
 	busy = true
-	_operation_request.timeout = timeout
-	var error: int = _operation_request.request(_base_url + endpoint, _headers(true), HTTPClient.METHOD_POST, JSON.stringify(body))
-	if error != OK:
-		_operation_kind = ""
-		busy = false
-		failed.emit(kind, "Не удалось отправить запрос удалённому серверу.")
+	_send_operation()
+
+
+func _send_operation() -> void:
+	_operation_retry_at = 0
+	_ensure_operation_request()
+	_operation_request.timeout = _operation_timeout
+	var error: int = _operation_request.request(_base_url + _operation_endpoint, _headers(true), HTTPClient.METHOD_POST, _operation_json)
+	if error == OK:
+		return
+	var result: int = HTTPRequest.RESULT_REQUEST_FAILED
+	match error:
+		ERR_CANT_CONNECT: result = HTTPRequest.RESULT_CANT_CONNECT
+		ERR_CANT_RESOLVE: result = HTTPRequest.RESULT_CANT_RESOLVE
+	if _operation_kind == "speak":
+		_reset_operation()
+		_on_speech_failure(0, null, result)
+	else:
+		_on_operation_failure(0, null, result)
+
+
+func _process_operation_retry() -> void:
+	if _operation_retry_at == 0 or Time.get_ticks_msec() < _operation_retry_at:
+		return
+	if _blocked or not connected:
+		_on_operation_failure(0, null, HTTPRequest.RESULT_CANT_CONNECT)
+	else:
+		_send_operation()
+
+
+func _reset_operation() -> void:
+	_operation_kind = ""
+	_operation_endpoint = ""
+	_operation_json = ""
+	_operation_timeout = 0.0
+	_operation_retry_at = 0
+	_operation_retried = false
+	busy = false
+
+
+func _cancel_operation() -> void:
+	if _operation_request != null:
+		# A deferred completion from the retired request must never reach the next operation.
+		_operation_request.request_completed.disconnect(_on_operation_completed)
+		_operation_request.cancel_request()
+		_operation_request.queue_free()
+		_operation_request = null
+	_reset_operation()
+
+
+func cancel_service_requests() -> void:
+	cancel_recording()
+	_pending_turn.clear()
+	_reset_speech_request()
+	_cancel_operation()
+	_end_playback()
 
 
 func _on_operation_completed(result: int, code: int, _headers_received: PackedStringArray, body: PackedByteArray) -> void:
-	if _closing:
+	if _closing or _operation_kind.is_empty() or _operation_retry_at != 0:
 		return
 	var kind: String = _operation_kind
-	_operation_kind = ""
-	busy = false
 	var parsed: Variant = null
 	if result == HTTPRequest.RESULT_SUCCESS and not body.is_empty():
 		var json: JSON = JSON.new()
 		if json.parse(body.get_string_from_utf8()) == OK:
 			parsed = json.data
 	if result != HTTPRequest.RESULT_SUCCESS or code < 200 or code >= 300 or not parsed is Dictionary or not bool(parsed.get("ok", false)):
-		var message: String = _safe_server_error(code, parsed, result)
-		if _is_blocked_error(code, parsed, result):
-			_block_service(message)
-		elif code >= 500:
-			# Verify the server's sticky block before allowing any new request.
-			_report_availability(false, message)
-			if _health_inflight:
-				_health_request.cancel_request()
-				_health_inflight = false
-			_request_health()
-		if kind != "speak" or not _discard_speech:
-			failed.emit(kind, message)
-		_dispatch_pending_turn()
+		if kind == "speak":
+			_reset_operation()
+			_on_speech_failure(code, parsed, result)
+		else:
+			_on_operation_failure(code, parsed, result)
 		return
+	_reset_operation()
 	var data: Dictionary = parsed
 	if str(data.get("source", "")) != "cloud":
+		if kind == "speak":
+			_on_speech_failure(code, parsed, result, true)
+			return
 		var source_error: String = "Ответ сервера не подтверждает облачный режим."
 		_block_service(source_error)
-		if kind != "speak" or not _discard_speech:
-			failed.emit(kind, source_error)
+		failed.emit(kind, source_error)
 		return
-	cloud_status = "available"
-	_report_availability(true, "OpenAI подключён; доступ подтверждён ответом.")
+	_confirm_cloud_response()
 	match kind:
 		"turn":
 			if not data.get("actions", []) is Array or not data.get("speech", "") is String:
@@ -628,14 +785,96 @@ func _on_operation_completed(result: int, code: int, _headers_received: PackedSt
 			else:
 				turn_received.emit(data)
 		"speak":
-			if not _discard_speech and not recording:
+			var actor: String = _speech_actor
+			var discarded: bool = _discard_speech or recording or _blocked
+			_reset_speech_request()
+			if not discarded:
 				var bytes: PackedByteArray = Marshalls.base64_to_raw(str(data.get("audio", "")))
-				if not _play_wav(bytes, _speech_actor):
+				if not _play_wav(bytes, actor):
 					failed.emit("speak", "Не удалось воспроизвести ответ. Реплика показана текстом.")
 		"slide":
 			data["index"] = _slide_index
 			analysis_received.emit(data)
 	_dispatch_pending_turn()
+
+
+func _on_operation_failure(code: int, data: Variant, result: int) -> void:
+	var kind: String = _operation_kind
+	var blocked: bool = _is_blocked_error(code, data, result)
+	if kind in ["turn", "slide"] and not _operation_retried and connected and not _blocked and not blocked and _can_retry_operation(code, data, result):
+		_operation_retried = true
+		_operation_retry_at = Time.get_ticks_msec() + OPERATION_RETRY_DELAY_MS
+		retrying.emit(kind, 1)
+		return
+
+	_reset_operation()
+	var message: String = _safe_server_error(code, data, result)
+	if blocked:
+		_block_service(message)
+	elif code >= 500:
+		_recheck_service(message)
+	failed.emit(kind, message)
+	_dispatch_pending_turn()
+
+
+func _can_retry_operation(code: int, data: Variant, result: int) -> bool:
+	# A read error can arrive after the service accepted the original POST.
+	if code == 0:
+		return result in [HTTPRequest.RESULT_CANT_CONNECT, HTTPRequest.RESULT_CANT_RESOLVE]
+	return code == 409 and result == HTTPRequest.RESULT_SUCCESS and data is Dictionary \
+		and not bool(data.get("ok", false)) and str(data.get("error", "")).to_lower().contains("busy")
+
+
+func _on_speech_failure(code: int, data: Variant, result: int, source_mismatch: bool = false) -> void:
+	var blocked: bool = source_mismatch or _is_blocked_error(code, data, result)
+	var discarded: bool = _discard_speech or _closing
+	if not blocked and not discarded and connected and not _blocked and _playing_actor.is_empty() and _speech_attempt == 0 and _can_retry_speech(code, data, result):
+		if _speech_stream != null:
+			_speech_stream.close()
+			_speech_stream = null
+		_speech_attempt = 1
+		_speech_retry_at = Time.get_ticks_msec() + SPEECH_RETRY_DELAY_MS
+		_operation_kind = "speak"
+		busy = true
+		retrying.emit("speak", _speech_attempt)
+		return
+
+	var message: String = _safe_server_error(code, data, result)
+	if source_mismatch:
+		message = "Ответ сервера не подтверждает облачный режим."
+	elif code == 200 and result == HTTPRequest.RESULT_REQUEST_FAILED:
+		message = "Не удалось воспроизвести ответ. Реплика показана текстом."
+	_reset_speech_request()
+	if blocked:
+		_block_service(message)
+	elif code >= 500:
+		_recheck_service(message)
+	if not discarded:
+		failed.emit("speak", message)
+	_end_playback()
+	_dispatch_pending_turn()
+
+
+func _can_retry_speech(code: int, data: Variant, result: int) -> bool:
+	if code in [409, 503]:
+		return result == HTTPRequest.RESULT_SUCCESS and data is Dictionary
+	if code != 0 and code != 200:
+		return false
+	return result in [HTTPRequest.RESULT_CANT_CONNECT, HTTPRequest.RESULT_CANT_RESOLVE, HTTPRequest.RESULT_CONNECTION_ERROR, HTTPRequest.RESULT_NO_RESPONSE, HTTPRequest.RESULT_TIMEOUT]
+
+
+func _confirm_cloud_response() -> void:
+	cloud_status = "available"
+	_report_availability(true, "OpenAI подключён; доступ подтверждён ответом.")
+
+
+func _recheck_service(message: String) -> void:
+	# Verify the server's sticky block before allowing any new request.
+	_report_availability(false, message)
+	if _health_inflight:
+		_health_request.cancel_request()
+		_health_inflight = false
+	_request_health()
 
 
 func _dispatch_pending_turn() -> void:
@@ -653,7 +892,7 @@ func _is_blocked_error(code: int, data: Variant, result: int) -> bool:
 		if bool(data.get("blocked", false)):
 			return true
 		var detail: String = str(data.get("error", "")).to_lower()
-		return detail.contains("region") or detail.contains("регион") or detail.contains("api key") or detail.contains("ключ openai") or detail.contains("quota") or detail.contains("квот")
+		return detail.contains("region") or detail.contains("регион") or detail.contains("api key") or detail.contains("ключ openai") or detail.contains("quota") or detail.contains("квот") or detail.contains("restricted") or detail.contains("forbidden") or detail.contains("unauthorized") or detail.contains("access denied")
 	return false
 
 
@@ -788,17 +1027,11 @@ func shutdown() -> void:
 	if _closing:
 		return
 	_closing = true
-	cancel_recording()
-	stop_audio()
+	cancel_service_requests()
 	_last_spoken_actor = ""
 	_last_spoken_audio = null
 	if _health_request != null:
 		_health_request.cancel_request()
-	if _operation_request != null:
-		_operation_request.cancel_request()
-	_pending_turn.clear()
-	_operation_kind = ""
-	busy = false
 	connected = false
 	can_record = false
 	can_speak = false

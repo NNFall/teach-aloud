@@ -8,8 +8,11 @@ const HUD := preload("res://scripts/hud.gd")
 const VOICE := preload("res://scripts/voice.gd")
 const INTERACTION := preload("res://scripts/interaction.gd")
 const SESSION := preload("res://scripts/session.gd")
+const LESSON_GUIDE := preload("res://scripts/lesson_guide.gd")
+const COACH := preload("res://scripts/coach.gd")
+const LINE_FEEDBACK := preload("res://scripts/line_feedback.gd")
 const SETTINGS_FILE := "user://settings.cfg"
-const DEFAULT_OPTIONS := {"ai": true, "voice": true, "subtitles": false, "speed": 0.62,
+const DEFAULT_OPTIONS := {"ai": true, "voice": true, "subtitles": false, "line_feedback": true, "speed": 1.0,
 	"sensitivity": 0.002, "input_device": "", "output_device": ""}
 
 var world
@@ -20,6 +23,9 @@ var ui
 var voice
 var interaction
 var session
+var guide
+var coach
+var line_feedback
 
 var _options: Dictionary = {}
 var _ready_for_play := false
@@ -87,7 +93,20 @@ func _ready() -> void:
 	add_child(session)
 	session.setup({"world": world, "player": player, "students": students, "slides": slides,
 		"ui": ui, "voice": voice, "interaction": interaction}, _options, _test_mode)
+	ui.practice_dictionary_loaded.connect(session.load_practice_dictionary)
 	_ready_for_play = true
+	guide = LESSON_GUIDE.new()
+	guide.name = "LessonGuide"
+	ui.add_child(guide)
+	guide.setup(self)
+	session.practice_guide = guide
+	coach = COACH.new()
+	coach.name = "Coach"
+	ui.add_child(coach)
+	coach.setup(self)
+	line_feedback = LINE_FEEDBACK.new()
+	add_child(line_feedback)
+	line_feedback.setup(self)
 	if not _test_mode:
 		_restore_audio_devices()
 		voice.audio_devices_changed.connect(_audio_devices_changed)
@@ -103,18 +122,20 @@ func _process(delta: float) -> void:
 	session.tick()
 	var prompt: String = interaction.prompt()
 	if player.seated and str(world.held_by("teacher")).is_empty():
-		prompt = "F Встать  ·  P Презентация  ·  Q дать слово"
+		prompt = "F Встать  ·  P Презентация  ·  " + ("Q Вопрос ученика по слайду" if slides.active else "Q Попросить ученика задать вопрос")
 	if prompt != _last_prompt:
 		_last_prompt = prompt
 		ui.set_prompt(prompt)
 	var cloud_confirmed: bool = session.using_ai() and str(voice.cloud_status) == "available"
 	var speaker: String = voice.current_speaker()
-	var status := [session.active_student if speaker.is_empty() else speaker, cloud_confirmed,
+	var thinking: bool = session.thinking()
+	var status := [session.active_student, cloud_confirmed,
 		session.busy(), voice.recording, interaction.label(world.held_by("teacher")),
-		_voice_status(cloud_confirmed), not speaker.is_empty(), voice.is_replay()]
+		_voice_status(cloud_confirmed), not speaker.is_empty(), voice.is_replay(), speaker, thinking]
 	if status != _last_status:
 		_last_status = status
-		ui.set_status(status[0], status[1], status[2], status[3], status[4], status[5], status[6], status[7])
+		ui.set_status(status[0], status[1], status[2], status[3], status[4], status[5], status[6], status[7], status[8], status[9])
+	ui.update_student_markers(player.camera, students.actors)
 	var listening: Array = session.listening_state()
 	if listening != _last_listening:
 		_last_listening = listening
@@ -126,6 +147,8 @@ func _voice_status(cloud_confirmed: bool) -> String:
 		return "disabled"
 	if cloud_confirmed and voice.can_record and voice.can_speak:
 		return "ready"
+	if voice.connected and str(voice.cloud_status) == "unchecked":
+		return "waiting"
 	if not voice.connected and str(voice.cloud_status) not in ["no_key", "unavailable"]:
 		return "no_connection"
 	return "unavailable"
@@ -210,12 +233,24 @@ func _shortcut(code: int) -> bool:
 			_ask()
 		KEY_TAB:
 			session.active_student = "max" if session.active_student == "leo" else "leo"
+		KEY_G:
+			guide.toggle()
+		KEY_BRACKETLEFT:
+			guide.previous_step()
+		KEY_BRACKETRIGHT:
+			guide.next_step()
+		KEY_L:
+			guide.cycle_lesson()
+		KEY_V:
+			guide.pick_words()
 		KEY_ENTER, KEY_KP_ENTER:
 			_begin_text()
 		KEY_SPACE:
 			session.start_recording()
 		KEY_H:
-			session.hint()
+			coach.hint()
+		KEY_B:
+			coach.review()
 		KEY_J:
 			session.repeat()
 		KEY_K:
@@ -262,7 +297,7 @@ func _command(action: String) -> void:
 		"ask":
 			_ask()
 		"help":
-			session.hint()
+			coach.hint()
 		"repeat":
 			session.repeat()
 		"reply_text":
@@ -336,9 +371,6 @@ func _seat_blocked(message: String) -> void:
 
 
 func _ask() -> void:
-	var target: String = interaction.selected()
-	if target in ["leo", "max"]:
-		session.active_student = target
 	session.give_floor()
 
 
@@ -447,5 +479,7 @@ func _quit() -> void:
 
 
 func _shutdown_voice() -> void:
+	if is_instance_valid(line_feedback):
+		line_feedback.reset()
 	if voice != null:
 		voice.shutdown()
