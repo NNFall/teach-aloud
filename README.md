@@ -2,7 +2,7 @@
 
 **English Classroom Simulator**
 
-Teach a robotics lesson in English. Walk around a first-person classroom, show Leo and Mia a part, ask one of them to move an object, or explain a slide in your own words. Typed and spoken conversations use a dedicated Teach Aloud server.
+Teach a robotics lesson in English. Walk around a first-person classroom, show Leo and Max a part, ask one of them to move an object, or explain a slide in your own words. Typed and spoken conversations use a dedicated Teach Aloud server.
 
 ![A first-person view of the Teach Aloud robotics classroom](docs/images/classroom.png)
 
@@ -27,11 +27,11 @@ To make the Windows executable, install the matching Godot 4.8 export templates 
 .\tools\build.ps1 -GodotConsoleExe (Get-Command godot -CommandType Application).Source
 ```
 
-Use **WASD** and the mouse to move and look, **E** to interact, and **Tab** to choose a pupil. Once connected, press **Enter** to type in English or hold **Space** or the on-screen talk button to speak. **C** releases or recaptures the cursor. Press **Q** to invite a question, **H** for a hint, **J** to repeat the last reply, and **Esc** for settings and audio devices. [Full controls and setup in Russian](docs/ru.md)
+Use **WASD** and the mouse to move and look, **E** to interact, and **Tab** to choose Leo or Max. Once connected, hold **Space** or the on-screen talk button to speak; press **Enter** if you prefer typing. Pupils speak without showing their reply text by default. **J** globally replays the last fully heard reply from either pupil in its original voice, without sending another request or repeating its action. **K** shows or hides that reply's text. Turn on automatic subtitles in settings if you want every new spoken reply displayed. If speech is unavailable, the reply appears as text automatically. **C** releases or recaptures the cursor for mouse controls; release it to hold the on-screen talk button with the mouse. Press **Q** to give the selected pupil the floor, **H** for a hint, and **Esc** for settings and audio devices. [Full controls and setup in Russian](docs/ru.md)
 
 ## Present and review
 
-- Press **P** to show the included three-slide robotics lesson and use **← / →** or **Page Up / Page Down** to change pages. Both classroom displays follow the same slide.
+- Press **P** to show the included three-slide robotics lesson and use **← / →** or **Page Up / Page Down** to change pages. Both classroom displays follow the same slide. On a new slide, press **Q** to invite the selected pupil to ask a question about it.
 - Press **I** to select one or more personal slides. PNG, JPEG and WebP open directly. PDF and PPTX use a local converter. Imported decks are kept in the application's local data. [Presentation setup](tools/PRESENTATION.md)
 - Open **История разговора** from the pause menu for a recap of this lesson. Independent attempts, attempts after a hint and unrecognised voice turns have separate counts. You can optionally load a D24 CSV and review vocabulary matches from this lesson. The dictionary stays in the running application's memory.
 

@@ -8,7 +8,8 @@ are in metres; Blender uses Z-up and the exported GLB files use glTF Y-up.
 | Source | Contents |
 | --- | --- |
 | `Classroom.blend` | Classroom, furniture, props, staged characters, printer and equipment shelf. |
-| `Leo.blend` | Base student model used to build both Leo and Mia. |
+| `Leo.blend` | Leo's editable base and the shared student proportions and hand geometry. |
+| `max_character.py` | Max's original head, hair, glasses, jacket, trousers and sneakers. |
 | `Cube.blend` | Puzzle cube, with individually transformable pieces. |
 | `Printer.blend` | Standalone open-frame 3D printer. |
 | `Kits.blend` | Standalone robotics equipment shelf. |
@@ -35,6 +36,11 @@ classroom GLBs and `layout.json`, `cube.glb` is the puzzle, `kids/` contains
 the two students, and `rigs/` contains editable rigged Blender files. These
 commands do not overwrite `game/assets/`. Review and copy the generated files
 there explicitly if you intend to replace the game's current assets.
+
+To rebuild just Max, pass `-- --character Max` to the student exporter. It
+creates `kids/max.glb` and the editable `rigs/max-rig.blend`. The two students
+share the same named body joints and grip points. The game drives the posture,
+hands, eyes and mouth at runtime.
 
 To choose a different output directory, append `-- --output path/to/directory`
 to any command. The cube and student exporters also accept `--source` after the

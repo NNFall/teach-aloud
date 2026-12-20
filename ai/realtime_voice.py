@@ -185,7 +185,7 @@ def _voice_session(stream, pcm, context, image):
                     "transcription": {
                         "model": "gpt-transcribe",
                         "languages": ["en"],
-                        "prompt": "English robotics classroom. Student names: Leo and Mia.",
+                        "prompt": "English robotics classroom. Student names: Leo and Max.",
                     },
                     "turn_detection": None,
                 },

@@ -88,14 +88,14 @@ func configure(id: String, label: String, asset_path: String) -> void:
 	_model = _load_model(asset_path)
 	add_child(_model)
 	_model_rest = _model.position
-	_face.setup(_model, id == "mia")
+	_face.setup(_model, id == "max")
 	_feet.setup(_model)
 	for tag: String in ["Body", "Head", "ArmL", "ArmR", "ElbowL", "ElbowR", "HandL", "HandR", "GripL", "GripR", "LegL", "LegR", "KneeL", "KneeR"]:
 		var joint := _model.find_child(tag, true, false) as Node3D
 		if joint != null:
 			_pivots[tag] = joint
 			_rest_angles[tag] = joint.rotation
-	_time = 0.6 if id == "mia" else 0.0
+	_time = 0.6 if id == "max" else 0.0
 
 
 func set_route(points: PackedVector2Array) -> void:

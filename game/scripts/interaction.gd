@@ -8,7 +8,7 @@ const RUSSIAN := {
 	"blue_box": "синяя коробка", "red_box": "красная коробка", "cube": "кубик", "wheel": "колесо",
 	"motor": "мотор", "board_chip": "плата Arduino", "teacher_desk": "учительский стол", "teacher_chair": "учительский стул",
 	"desk_1": "первая парта", "desk_2": "вторая парта", "desk_3": "третья парта", "desk_4": "четвёртая парта",
-	"desk_5": "пятая парта", "leo": "Leo", "mia": "Mia", "laptop": "ноутбук", "board": "доска",
+	"desk_5": "пятая парта", "leo": "Лео", "max": "Макс", "laptop": "ноутбук", "board": "доска",
 	"floor": "пол", "corner_1": "передний левый угол", "corner_2": "дальний правый угол",
 	"corner_3": "дальний левый угол", "corner_4": "дальний правый угол", "door": "дверь", "window": "окно",
 }
@@ -84,8 +84,8 @@ func prompt() -> String:
 		var held_text := "%s  ·  ПКМ показать  ·  R + мышь повернуть" % label(held)
 		if held == "cube":
 			held_text += "  ·  T повернуть верх"
-		if _in_reach() and id in ["leo", "mia"]:
-			return "E Передать %s  ·  %s" % [label(id), held_text]
+		if _in_reach() and id in ["leo", "max"]:
+			return "E Передать %s  ·  %s" % ["Максу" if id == "max" else label(id), held_text]
 		if _in_reach() and (id == "floor" or id.begins_with("desk_") or id == "teacher_desk"):
 			return "E Положить  ·  %s" % held_text
 		return held_text
@@ -96,7 +96,7 @@ func prompt() -> String:
 		return "P Презентация  ·  F Сесть / встать" if id == "laptop" else "F Сесть / встать  ·  ЛКМ указать"
 	if _in_reach() and world.is_openable(id):
 		return "E Открыть / закрыть  ·  %s  ·  ЛКМ указать" % label(id)
-	if id in ["leo", "mia"]:
+	if id in ["leo", "max"]:
 		return "%s  ·  Q дать слово  ·  Enter написать" % label(id)
 	if not pointed.is_empty():
 		return "Указано: %s" % label(pointed)
@@ -121,10 +121,10 @@ func interact() -> String:
 				_emit("toggle", id)
 			else:
 				ui.notify("Освободите место или дождитесь завершения движения.")
-		elif id in ["leo", "mia"]:
+		elif id in ["leo", "max"]:
 			return id
 		return ""
-	if id in ["leo", "mia"]:
+	if id in ["leo", "max"]:
 		if world.transfer_item(held, "teacher", id):
 			_emit("give", held, id)
 			return id

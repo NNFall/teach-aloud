@@ -46,7 +46,7 @@ func setup(world, player: Node3D) -> void:
 	if teacher_seat.size() == 3:
 		_front_focus = _vector(teacher_seat) + Vector3.UP * 1.35
 	_spawn("leo", "Leo", Vector2(-0.88, -0.91))
-	_spawn("mia", "Mia", Vector2(0.84, 0.73))
+	_spawn("max", "Max", Vector2(0.84, 0.73))
 
 
 func execute(actor: String, actions: Array) -> void:
@@ -401,7 +401,7 @@ func _cannot_take(actor: String, id: String) -> String:
 	if holder == actor:
 		return "I already have it."
 	if not holder.is_empty():
-		return "Mia has it." if holder == "mia" else "Leo has it."
+		return "Max has it." if holder == "max" else "Leo has it."
 	if not _held_item(actor).is_empty():
 		return "My hands are full."
 	return ""
@@ -525,7 +525,7 @@ func _build_map(colliders: Array) -> void:
 		if id == "chair_3_2":
 			_chairs["leo"] = Vector3(at.x, 0, at.z)
 		elif id == "chair_4_1":
-			_chairs["mia"] = Vector3(at.x, 0, at.z)
+			_chairs["max"] = Vector3(at.x, 0, at.z)
 		var footprint := Rect2(_flat(low), _flat(size))
 		if id == "teacher_desk" or id.begins_with("desk_"):
 			_worktops[id] = {"rect": footprint, "height": high.y}

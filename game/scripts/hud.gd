@@ -47,6 +47,9 @@ var _toast_label: Label
 var _speech_panel: PanelContainer
 var _speech_name: Label
 var _speech_label: Label
+var _listening_panel: PanelContainer
+var _repeat_button: Button
+var _reply_text_button: Button
 var _text_panel: PanelContainer
 var _text_input: LineEdit
 var _menu_overlay: Control
@@ -83,6 +86,8 @@ var _options: Dictionary = {
 var _actor: String = "leo"
 var _connected: bool = false
 var _busy: bool = false
+var _speaking: bool = false
+var _replaying: bool = false
 var _recording: bool = false
 var _voice_state: String = "unavailable"
 var _held: String = ""
@@ -91,6 +96,10 @@ var _editing: bool = false
 var _syncing: bool = false
 var _toast_generation: int = 0
 var _speech_generation: int = 0
+var _speech_visible: bool = false
+var _repeat_actor: String = ""
+var _text_actor: String = ""
+var _repeat_available: bool = false
 var _hints_generation: int = 0
 var _shortcut_window_active: bool = false
 var _force_shortcuts: bool = false
@@ -112,6 +121,7 @@ func setup() -> void:
 	_build_bottom_bar()
 	_build_toast()
 	_build_speech()
+	_build_listening()
 	_build_text_entry()
 	_build_menu()
 	_refresh_status()
@@ -387,6 +397,31 @@ func _build_speech() -> void:
 	box.add_child(_speech_label)
 
 
+func _build_listening() -> void:
+	_listening_panel = _panel(PANEL, 5, 10)
+	_listening_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_listening_panel)
+	_listening_panel.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_RIGHT)
+	_listening_panel.offset_left = -241
+	_listening_panel.offset_right = -22
+	_listening_panel.offset_top = -103
+	_listening_panel.offset_bottom = -57
+	var buttons := HBoxContainer.new()
+	buttons.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	buttons.add_theme_constant_override("separation", 5)
+	_listening_panel.add_child(buttons)
+	_repeat_button = _emit_button(buttons, "J  Повтор", "repeat")
+	_reply_text_button = _emit_button(buttons, "K  Текст", "reply_text")
+	for button in [_repeat_button, _reply_text_button]:
+		button.focus_mode = Control.FOCUS_NONE
+		button.alignment = HORIZONTAL_ALIGNMENT_CENTER
+		button.custom_minimum_size.y = 34
+		button.add_theme_font_size_override("font_size", 13)
+		button.add_theme_color_override("font_disabled_color", MUTED)
+		button.add_theme_stylebox_override("disabled", _style(Color(0.94, 0.94, 0.90, 1.0), 8, Color.TRANSPARENT, 0, 5))
+	_listening_panel.hide()
+
+
 func _build_text_entry() -> void:
 	_text_panel = _panel(PANEL, 12, 12)
 	_root.add_child(_text_panel)
@@ -548,7 +583,7 @@ func _build_settings_page(stack: Control) -> void:
 	_voice_toggle = CheckButton.new()
 	_voice_toggle.text = "Синтетический голос учеников"
 	_subtitles_toggle = CheckButton.new()
-	_subtitles_toggle.text = "Показывать субтитры после ответа"
+	_subtitles_toggle.text = "Автоматические субтитры"
 	for toggle in [_ai_toggle, _voice_toggle, _subtitles_toggle]:
 		toggle.add_theme_font_size_override("font_size", 15)
 		_decorate_toggle(toggle)
@@ -672,7 +707,8 @@ func _build_controls_page(stack: Control) -> void:
 		["Tab", "выбрать ученика"],
 		["Enter", "написать реплику"],
 		["Пробел", "удерживать, пока говоришь"],
-		["H / J", "подсказка / повтор"],
+		["H", "попросить подсказку"],
+		["J / K", "повторить звук / открыть текст"],
 		["Esc", "пауза и настройки"]
 	]:
 		right.add_child(_key_hint(item[0], item[1]))
@@ -836,8 +872,8 @@ func _actor_name(actor: String) -> String:
 	match actor.to_lower():
 		"leo", "лео":
 			return "Лео"
-		"mia", "мия":
-			return "Мия"
+		"max", "макс":
+			return "Макс"
 		"teacher", "user", "ты":
 			return "Ты"
 		_:
@@ -860,7 +896,9 @@ func _refresh_status() -> void:
 	if not is_instance_valid(_actor_label):
 		return
 	var student = _actor_name(_actor)
-	if _busy:
+	if _speaking:
+		_actor_label.text = ("%s · повтор" if _replaying else "%s · говорит") % student
+	elif _busy:
 		_actor_label.text = "%s · отвечает" % student
 	else:
 		_actor_label.text = "%s · слушает" % student
@@ -928,6 +966,7 @@ func set_menu(open: bool) -> void:
 	elif _restore_hints_after_help:
 		_restore_hints_after_help = false
 		_start_hints_period(true)
+	_refresh_listening()
 
 
 func is_menu() -> bool:
@@ -941,7 +980,7 @@ func begin_text() -> void:
 	_editing = true
 	_crosshair.visible = false
 	_text_panel.visible = true
-	_speech_panel.visible = false
+	_refresh_listening()
 	_text_input.clear()
 	_text_input.grab_focus()
 
@@ -953,6 +992,7 @@ func close_text() -> void:
 	_crosshair.visible = not _menu_open
 	_text_input.release_focus()
 	_text_panel.visible = false
+	_refresh_listening()
 	option.emit("editing", false)
 
 
@@ -1026,10 +1066,13 @@ func _hide_toast_after(generation: int, seconds: float) -> void:
 		_toast_panel.visible = false
 
 
-func set_status(actor: String, connected: bool, busy: bool, recording: bool, held: String, voice_state: String = "unavailable") -> void:
+func set_status(actor: String, connected: bool, busy: bool, recording: bool, held: String,
+		voice_state: String = "unavailable", speaking: bool = false, replaying: bool = false) -> void:
 	_actor = actor
 	_connected = connected
 	_busy = busy
+	_speaking = speaking
+	_replaying = replaying
 	_recording = recording
 	_held = held
 	_voice_state = voice_state
@@ -1042,7 +1085,8 @@ func say(actor: String, text: String, seconds: float = 5.0) -> void:
 	_speech_name.text = _actor_name(actor).to_upper()
 	_speech_label.text = text
 	_fit_label_width(_speech_label, text, 100.0, 620.0)
-	_speech_panel.visible = not text.is_empty() and not _editing
+	_speech_visible = not text.is_empty()
+	_refresh_listening()
 	if not text.is_empty() and seconds > 0.0:
 		_hide_speech_after(generation, seconds)
 
@@ -1050,7 +1094,40 @@ func say(actor: String, text: String, seconds: float = 5.0) -> void:
 func _hide_speech_after(generation: int, seconds: float) -> void:
 	await get_tree().create_timer(seconds, true).timeout
 	if is_inside_tree() and generation == _speech_generation:
-		_speech_panel.visible = false
+		hide_speech()
+
+
+func has_speech_text() -> bool:
+	return _speech_visible
+
+
+func hide_speech() -> void:
+	_speech_generation += 1
+	_speech_visible = false
+	_speech_label.text = ""
+	_speech_name.text = ""
+	_refresh_listening()
+
+
+func set_listening(repeat_actor: String, text_actor: String, can_repeat: bool) -> void:
+	_repeat_actor = repeat_actor
+	_text_actor = text_actor
+	_repeat_available = can_repeat
+	_refresh_listening()
+
+
+func _refresh_listening() -> void:
+	var in_lesson := not _editing and not _menu_open
+	_speech_panel.visible = in_lesson and _speech_visible
+	_listening_panel.visible = in_lesson and (not _repeat_actor.is_empty() or not _text_actor.is_empty())
+	_repeat_button.disabled = _repeat_actor.is_empty() or not _repeat_available
+	_reply_text_button.disabled = _text_actor.is_empty()
+	_reply_text_button.text = "K  Скрыть" if _speech_visible else "K  Текст"
+	_repeat_button.tooltip_text = (
+		"Повторить реплику · " + _actor_name(_repeat_actor) if not _repeat_actor.is_empty()
+		else "Повтор появится после озвученной реплики."
+	)
+	_reply_text_button.tooltip_text = "Скрыть текст" if _speech_visible else "Показать текст реплики · " + _actor_name(_text_actor)
 
 
 func set_slide(active: bool, index: int, total: int, _title: String) -> void:

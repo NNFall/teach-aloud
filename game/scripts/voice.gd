@@ -51,6 +51,9 @@ var _capture_no_frames: float = 0.0
 var _operation_kind: String = ""
 var _speech_actor: String = ""
 var _playing_actor: String = ""
+var _playing_replay: bool = false
+var _last_spoken_actor: String = ""
+var _last_spoken_audio: AudioStreamWAV
 var _discard_speech: bool = false
 var _pending_turn: Dictionary = {}
 var _slide_index: int = 0
@@ -241,10 +244,10 @@ func _handle_device_changes(old_inputs: PackedStringArray, inputs: PackedStringA
 		cancel_recording()
 		failed.emit("mic", "Список микрофонов изменился; запись отменена. Проверьте устройство и повторите.")
 	if _output_device != DEFAULT_DEVICE and not outputs.has(_output_device):
+		failed.emit("speak", "Устройство воспроизведения отключено. Выбрано системное устройство по умолчанию.")
 		stop_audio()
 		AudioServer.output_device = DEFAULT_DEVICE
 		_output_device = DEFAULT_DEVICE
-		failed.emit("speak", "Устройство воспроизведения отключено. Выбрано системное устройство по умолчанию.")
 		audio_devices_changed.emit(inputs, outputs)
 
 
@@ -493,7 +496,7 @@ func speak(actor: String, text: String, speed: float) -> void:
 	if text.strip_edges().is_empty() or recording:
 		return
 	if not connected:
-		failed.emit("speak", "Озвучивание недоступно; реплика остаётся в истории.")
+		failed.emit("speak", "Озвучивание недоступно. Реплика показана текстом.")
 		return
 	if busy:
 		failed.emit("speak", "Озвучивание пока занято предыдущим запросом.")
@@ -507,19 +510,52 @@ func speak(actor: String, text: String, speed: float) -> void:
 func stop_audio() -> void:
 	if _operation_kind == "speak":
 		_discard_speech = true
-	if _speech_player != null and _speech_player.playing:
+	if not _playing_actor.is_empty():
 		_speech_player.stop()
 		var actor: String = _playing_actor
 		_playing_actor = ""
-		if not actor.is_empty():
-			speech_ended.emit(actor)
+		_playing_replay = false
+		speech_ended.emit(actor)
 
 
 func _on_speech_finished() -> void:
 	var actor: String = _playing_actor
+	var replaying: bool = _playing_replay
 	_playing_actor = ""
+	_playing_replay = false
 	if not actor.is_empty():
+		if not replaying:
+			_last_spoken_actor = actor
+			_last_spoken_audio = _speech_player.stream as AudioStreamWAV
 		speech_ended.emit(actor)
+
+
+func last_spoken_actor() -> String:
+	return _last_spoken_actor
+
+
+func playing_speech() -> bool:
+	return not _playing_actor.is_empty()
+
+
+func current_speaker() -> String:
+	return _playing_actor
+
+
+func is_replay() -> bool:
+	return _playing_replay
+
+
+func speech_length() -> float:
+	return _speech_player.stream.get_length() if _speech_player != null and _speech_player.stream != null else 0.0
+
+
+func replay_last() -> bool:
+	if _closing or recording or busy or _last_spoken_audio == null:
+		return false
+	if not _playing_actor.is_empty() and not _playing_replay:
+		return false
+	return _play_stream(_last_spoken_audio, _last_spoken_actor, true)
 
 
 func analyze_slide(image: String, index: int) -> void:
@@ -580,7 +616,8 @@ func _on_operation_completed(result: int, code: int, _headers_received: PackedSt
 	if str(data.get("source", "")) != "cloud":
 		var source_error: String = "Ответ сервера не подтверждает облачный режим."
 		_block_service(source_error)
-		failed.emit(kind, source_error)
+		if kind != "speak" or not _discard_speech:
+			failed.emit(kind, source_error)
 		return
 	cloud_status = "available"
 	_report_availability(true, "OpenAI подключён; доступ подтверждён ответом.")
@@ -594,7 +631,7 @@ func _on_operation_completed(result: int, code: int, _headers_received: PackedSt
 			if not _discard_speech and not recording:
 				var bytes: PackedByteArray = Marshalls.base64_to_raw(str(data.get("audio", "")))
 				if not _play_wav(bytes, _speech_actor):
-					failed.emit("speak", "Не удалось воспроизвести ответ. Реплика остаётся в истории.")
+					failed.emit("speak", "Не удалось воспроизвести ответ. Реплика показана текстом.")
 		"slide":
 			data["index"] = _slide_index
 			analysis_received.emit(data)
@@ -720,17 +757,28 @@ func _play_wav(bytes: PackedByteArray, actor: String) -> bool:
 		index = start + length + (length % 2)
 	if format != 1 or bits != 16 or channels not in [1, 2] or sample_rate < 8000 or sample_rate > 48000:
 		return false
-	if samples.is_empty() or samples.size() % (2 * channels) != 0:
+	if samples.is_empty() or samples.size() % (2 * channels) != 0 or samples.count(0) == samples.size():
 		return false
-	stop_audio()
 	var stream: AudioStreamWAV = AudioStreamWAV.new()
 	stream.format = AudioStreamWAV.FORMAT_16_BITS
 	stream.mix_rate = sample_rate
 	stream.stereo = channels == 2
 	stream.data = samples
+	return _play_stream(stream, actor, false)
+
+
+func _play_stream(stream: AudioStreamWAV, actor: String, replaying: bool) -> bool:
+	if _speech_player == null:
+		return false
+	stop_audio()
 	_speech_player.stream = stream
 	_playing_actor = actor
+	_playing_replay = replaying
 	_speech_player.play()
+	if not _speech_player.playing:
+		_playing_actor = ""
+		_playing_replay = false
+		return false
 	speech_started.emit(actor)
 	return true
 
@@ -742,6 +790,8 @@ func shutdown() -> void:
 	_closing = true
 	cancel_recording()
 	stop_audio()
+	_last_spoken_actor = ""
+	_last_spoken_audio = null
 	if _health_request != null:
 		_health_request.cancel_request()
 	if _operation_request != null:

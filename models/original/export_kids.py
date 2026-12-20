@@ -10,11 +10,14 @@ import argparse
 import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kid_geometry import (capsule, line, own, remove, remove_prefixes, rename_material, rounded_box, simple_material, sphere)
+from max_character import build_max_face, build_max_hair, build_max_outfit, max_face_depth, MAX_EYE_Z, MAX_EYE_X, MAX_MOUTH_Z
 from model_utils import output_directory, prepare_portable_save
 
 PROJECT = Path(__file__).resolve().parents[2]
 arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 source_parser = argparse.ArgumentParser(add_help=False)
+source_parser.add_argument("--character", choices=("Leo", "Max"))
 source_parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parent / "Leo.blend")
 source_options, _ = source_parser.parse_known_args(arguments)
 SOURCE = source_options.source.resolve()
@@ -22,49 +25,6 @@ MODELS = output_directory() / "rigs"
 ASSETS = output_directory() / "kids"
 MODELS.mkdir(parents=True, exist_ok=True)
 ASSETS.mkdir(parents=True, exist_ok=True)
-
-def rename_material(name, colour):
-    mat = bpy.data.materials[name]
-    mat.diffuse_color = (*colour, 1)
-    mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (*colour, 1)
-    return mat
-
-def own(obj, name, material):
-    obj.name = name
-    obj.parent = bpy.data.objects.get("Leo") or bpy.data.objects.get("Mia")
-    obj.data.materials.append(material)
-    return obj
-
-def sphere(name, loc, scale, material, segments=32, rings=20):
-    bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=rings, location=loc)
-    ob = own(bpy.context.object, name, material)
-    ob.scale = scale
-    for p in ob.data.polygons:
-        p.use_smooth = True
-    return ob
-
-def capsule(name, a, b, radius, material, extra=.008):
-    a, b = Vector(a), Vector(b)
-    obj = sphere(name, (a+b)/2, (radius, radius, (b-a).length/2+extra), material)
-    obj.rotation_mode = "QUATERNION"
-    obj.rotation_quaternion = (b-a).to_track_quat("Z", "Y")
-    return obj
-
-def rounded_box(name, loc, size, radius, material):
-    bpy.ops.mesh.primitive_cube_add(size=1, location=loc)
-    obj = own(bpy.context.object, name, material)
-    obj.dimensions = size
-    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-    bevel = obj.modifiers.new("Soft edge", "BEVEL")
-    bevel.width = radius
-    bevel.segments = 3
-    obj.modifiers.new("Weighted normals", "WEIGHTED_NORMAL")
-    return obj
-
-def remove(name):
-    obj = bpy.data.objects.get(name)
-    if obj:
-        bpy.data.objects.remove(obj, do_unlink=True)
 
 def make_pivot(name, parent, absolute_position):
     obj = bpy.data.objects.new(name, None)
@@ -80,110 +40,49 @@ def make_pivot(name, parent, absolute_position):
     return obj
 
 
-def simple_material(name, colour, roughness=.8):
-    existing = bpy.data.materials.get(name)
-    if existing is not None:
-        return existing
-    mat = bpy.data.materials.new(name)
-    mat.diffuse_color = (*colour,1)
-    mat.use_nodes = True
-    shader = mat.node_tree.nodes["Principled BSDF"]
-    shader.inputs["Base Color"].default_value = (*colour,1)
-    shader.inputs["Roughness"].default_value = roughness
-    return mat
-
-def line(name, points, thickness, material):
-    curve = bpy.data.curves.new(name, "CURVE")
-    curve.dimensions = "3D"
-    curve.resolution_u = 16
-    curve.bevel_depth = thickness
-    curve.bevel_resolution = 3
-    spline = curve.splines.new("BEZIER")
-    spline.bezier_points.add(len(points)-1)
-    for point, co in zip(spline.bezier_points, points):
-        point.co = co
-        point.handle_left_type = "AUTO"
-        point.handle_right_type = "AUTO"
-    obj = bpy.data.objects.new(name,curve)
-    bpy.context.collection.objects.link(obj)
-    return own(obj,name,material)
-
 def face_depth(x,z):
     # Approximate the front of the stylized, gently tapered head ellipsoid.
     ratio = max(.01, 1-(x/.132)**2-((z-1.22)/.14)**2)
     return -.112*math.sqrt(ratio)
 
-def remove_prefixes(prefixes):
-    for obj in list(bpy.context.scene.objects):
-        if any(obj.name.startswith(prefix) for prefix in prefixes):
-            bpy.data.objects.remove(obj,do_unlink=True)
-
-def setup_palette(character):
-    # Slightly richer, warm colors that remain clear under classroom lighting.
+def setup_leo_palette():
     rename_material("Eyes · warm white",(.98,.955,.88))
-    rename_material("Eyes · dark brown",(.115,.058,.031) if character=="Leo" else (.10,.13,.075))
-    rename_material("Hoodie · sky blue",(.10,.43,.70) if character=="Leo" else (.77,.235,.205))
-    rename_material("Hoodie · seams",(.26,.64,.82) if character=="Leo" else (.95,.42,.33))
-    rename_material("Hoodie · rib knit",(.065,.285,.48) if character=="Leo" else (.56,.12,.105))
-    rename_material("Hair · chestnut",(.15,.061,.029) if character=="Leo" else (.075,.032,.025))
-    rename_material("Hair · warm strands",(.215,.096,.047) if character=="Leo" else (.13,.057,.039))
-    if character=="Mia":
-        rename_material("Skin · warm peach",(.68,.385,.27))
-        rename_material("Skin · ear inner",(.57,.27,.20))
-        rename_material("Trousers · deep navy",(.075,.085,.135))
-        rename_material("Sneakers · denim",(.24,.17,.22))
-    else:
-        rename_material("Sneakers · denim",(.075,.15,.22))
+    rename_material("Eyes · dark brown",(.115,.058,.031))
+    rename_material("Hoodie · sky blue",(.10,.43,.70))
+    rename_material("Hoodie · seams",(.26,.64,.82))
+    rename_material("Hoodie · rib knit",(.065,.285,.48))
+    rename_material("Hair · chestnut",(.15,.061,.029))
+    rename_material("Hair · warm strands",(.215,.096,.047))
+    rename_material("Sneakers · denim",(.075,.15,.22))
 
-def build_hair(character):
-    remove_prefixes(("Hair lock ", "Mia hair ", "Mia freckle "))
-    cap=bpy.data.objects["Chestnut hair cap"]
-    cap.scale.x=.94
-    cap.scale.y=.98
+
+def build_leo_hair():
+    remove_prefixes(("Hair lock ",))
+    cap = bpy.data.objects["Chestnut hair cap"]
+    cap.scale.x = .94
+    cap.scale.y = .98
     for vertex in cap.data.vertices:
-        front=max(0,min(1,(-vertex.co.y-.015)/.10))
-        if vertex.co.z<1.310:
-            vertex.co.z+=(1.310-vertex.co.z)*front
-    hair=bpy.data.materials["Hair · chestnut"]
-    strand=bpy.data.materials["Hair · warm strands"]
-    if character=="Leo":
-        locks=[
-            ((-.087,-.077,1.306),(.025,.018,.043),-.25),
-            ((-.055,-.095,1.318),(.031,.018,.047),-.34),
-            ((-.015,-.105,1.325),(.033,.017,.046),-.40),
-            (( .028,-.101,1.327),(.033,.017,.043),-.43),
-            (( .070,-.085,1.314),(.028,.017,.040),-.38),
-        ]
-    else:
-        # A long, asymmetrical side-swept fringe gives Mia her own silhouette.
-        locks=[
-            ((-.057,-.083,1.319),(.061,.018,.032),-.38),
-            (( .012,-.100,1.325),(.069,.017,.028),-.27),
-            (( .071,-.081,1.313),(.039,.017,.029),-.28),
-        ]
-    for i,(loc,scale,rot) in enumerate(locks,1):
-        loc=(loc[0],loc[1],loc[2]+.022)
-        scale=(scale[0],scale[1],scale[2]*.72)
-        obj=sphere("Face hair lock %d"%i,loc,scale,strand if i in (2,4) else hair)
-        obj.rotation_euler[1]=rot
-    # Short swept highlights emphasize soft separate locks without ink outlines.
-    for sign in (-1,1):
-        x=sign*.074
-        line("Face hair sheen %s"%sign,[(x*.75,-.080,1.362),
-            (x,-.100,1.341),(x*1.04,-.102,1.323)],.0011,strand)
-    if character=="Mia":
-        tie=simple_material("Mia · golden hair ties",(.90,.56,.14))
-        for sign in (-1,1):
-            # Two slightly tapered braided tails, tucked behind the ears.
-            sphere("Face Mia braid top %s"%sign,(sign*.137,.043,1.180),(.029,.039,.068),hair)
-            sphere("Face Mia braid middle %s"%sign,(sign*.145,.047,1.134),(.031,.040,.048),strand)
-            sphere("Face Mia braid end %s"%sign,(sign*.150,.045,1.093),(.024,.033,.036),hair)
-            sphere("Face Mia hair tie %s"%sign,(sign*.143,.043,1.205),(.028,.041,.009),tie,24,16)
-            for index in range(2):
-                z=1.155-index*.035
-                line("Face Mia braid glint %s %d"%(sign,index),
-                     [(sign*.128,-.001,z+.012),(sign*.143,-.003,z),
-                      (sign*.157,.002,z-.010)],.0014,strand)
+        front = max(0, min(1, (-vertex.co.y-.015)/.10))
+        if vertex.co.z < 1.310:
+            vertex.co.z += (1.310-vertex.co.z)*front
+    hair = bpy.data.materials["Hair · chestnut"]
+    strand = bpy.data.materials["Hair · warm strands"]
+    locks = [
+        ((-.087,-.077,1.306),(.025,.018,.043),-.25),
+        ((-.055,-.095,1.318),(.031,.018,.047),-.34),
+        ((-.015,-.105,1.325),(.033,.017,.046),-.40),
+        (( .028,-.101,1.327),(.033,.017,.043),-.43),
+        (( .070,-.085,1.314),(.028,.017,.040),-.38),
+    ]
+    for index, (loc, scale, rotation) in enumerate(locks, 1):
+        loc = (loc[0], loc[1], loc[2]+.022)
+        scale = (scale[0], scale[1], scale[2]*.72)
+        lock = sphere("Face hair lock %d" % index, loc, scale, strand if index in (2,4) else hair)
+        lock.rotation_euler[1] = rotation
+    for sign in (-1, 1):
+        x = sign*.074
+        line("Face hair sheen %s" % sign, [(x*.75,-.080,1.362),
+            (x,-.100,1.341),(x*1.04,-.102,1.323)], .0011, strand)
 
 
 def skin_patch(name,cx,cz,rx,rz,material):
@@ -209,17 +108,7 @@ def lid_strip(name, x, eye_y, z, sign, material):
                       (x,eye_y-.012,z-.003),
                       (x+.025,eye_y+sign*.30*.025-.010,z-.012)],.002,material)
 
-def sleeve_ring(name,center,direction,radius,material):
-    bpy.ops.mesh.primitive_torus_add(major_segments=24,minor_segments=8,
-        location=center,major_radius=radius,minor_radius=.0022)
-    obj=own(bpy.context.object,name,material)
-    obj.rotation_mode="QUATERNION"
-    obj.rotation_quaternion=Vector(direction).to_track_quat("Z","Y")
-    for polygon in obj.data.polygons:
-        polygon.use_smooth=True
-    return obj
-
-def build_face(character):
+def build_leo_face():
     remove_prefixes(("Ear.","Ear inner.","Eye white.","Iris.","Eye catchlight.","Eyebrow.","Nose","Gentle smile"))
     head=bpy.data.objects["Head"]
     head.scale=(.132,.112,.14)
@@ -234,9 +123,8 @@ def build_face(character):
     iris=bpy.data.materials["Eyes · dark brown"]
     glint=bpy.data.materials["Eyes · catchlight"]
     hair=bpy.data.materials["Hair · chestnut"]
-    blush=simple_material("Face · gentle blush",(.80,.43,.365) if character=="Leo" else (.70,.34,.29))
+    blush=simple_material("Face · gentle blush",(.80,.43,.365))
     pupil=simple_material("Eyes · pupils",(.025,.018,.014),.45)
-    freckles=simple_material("Face · freckles",(.45,.22,.14))
     for anatomy,sign in (("L",1),("R",-1)):
         sphere("Face ear."+anatomy,(sign*.128,.003,1.218),(.023,.020,.032),skin)
         sphere("Face ear inner."+anatomy,(sign*.143,-.013,1.218),(.007,.005,.018),inner,24,16)
@@ -258,15 +146,12 @@ def build_face(character):
              (x,eye_y-.010,1.263),(x+.025,eye_y+sign*.30*(.025)-.008,1.254)],.00115,hair)
         lid_strip("Face lid."+anatomy,x,eye_y,1.269,sign,skin)
         brow_y=face_depth(x,1.285)-.005
-        brow_peak=1.287+(.004 if character=="Mia" else 0)
-        line("Face brow."+anatomy,[(x-.024,brow_y+sign*.30*(-.024),1.280+(.002 if character=="Mia" and sign>0 else 0)),
+        brow_peak=1.287
+        line("Face brow."+anatomy,[(x-.024,brow_y+sign*.30*(-.024),1.280),
              (x,brow_y-.002,brow_peak),(x+.023,brow_y+sign*.30*.023,1.281)],.0023,hair)
         cheek_x=sign*.081
         cheek_z=1.197
         skin_patch("Face cheek."+anatomy,cheek_x,cheek_z,.013,.0052,blush)
-        if character=="Mia":
-            for j,(xx,zz) in enumerate(((.069,1.202),(.079,1.204),(.089,1.201)),1):
-                skin_patch("Face freckle %d.%s"%(j,anatomy),sign*xx,zz,.0012,.0012,freckles)
     nose_y=face_depth(0,1.204)-.0015
     sphere("Face nose",(0,nose_y,1.204),(.008,.0055,.0095),skin,24,16)
     mouth=bpy.data.materials["Smile"]
@@ -274,7 +159,7 @@ def build_face(character):
          (0,face_depth(0,1.159)-.002,1.159),(.021,face_depth(.021,1.165)-.002,1.165)],.00135,mouth)
     skin_patch("Face mouth open",0,1.160,.011,.0014,mouth)
 
-def add_clothing_details(character):
+def add_leo_clothing_details():
     shade=bpy.data.materials["Hoodie · rib knit"]
     seam=bpy.data.materials["Hoodie · seams"]
     fabric=bpy.data.materials["Hoodie · sky blue"]
@@ -283,8 +168,8 @@ def add_clothing_details(character):
     neck.scale.y*=.72
     sphere("Clothing soft neck collar",(0,-.004,1.033),(.090,.072,.036),shade)
     torso=bpy.data.objects["Hoodie torso"]
-    torso.scale.x*=.90 if character=="Mia" else .96
-    bpy.data.objects["Ribbed sweatshirt hem"].scale.x*=.90 if character=="Mia" else .96
+    torso.scale.x*=.96
+    bpy.data.objects["Ribbed sweatshirt hem"].scale.x*=.96
     # A discreet kangaroo pocket and small shoulder seams add readable detail.
     line("Clothing pocket seam",[(-.115,-.112,.787),(-.103,-.113,.744),
          (0,-.115,.733),(.103,-.113,.744),(.115,-.112,.787)],.0018,shade)
@@ -299,9 +184,7 @@ def add_clothing_details(character):
                 (sign*.064,yy+(0 if sign<0 else .013),.097),(.005,.014,.026),.002,seam)
         line("Clothing shoulder seam."+side,[(sign*.14,-.080,.986),
              (sign*.17,-.061,.955),(sign*.18,-.045,.928)],.0011,seam)
-    if character=="Mia":
-        button=simple_material("Mia · jacket accent",(.98,.69,.18))
-        sphere("Clothing Mia pocket accent",(.088,-.117,.758),(.006,.002,.006),button,16,8)
+
 
 def build_articulated_parts():
     hoodie = bpy.data.materials["Hoodie · sky blue"]
@@ -318,12 +201,6 @@ def build_articulated_parts():
         capsule("Upper sleeve."+source_side, shoulder, elbow, .053, hoodie, .015)
         capsule("Lower sleeve."+source_side, elbow, wrist, .050, hoodie, .012)
         sphere("Elbow joint."+source_side, elbow, (.051,.051,.051), hoodie)
-        if bpy.data.objects.get("Mia"):
-            accent=bpy.data.materials["Hoodie · cotton cords"]
-            for j,t in enumerate((.34,.53),1):
-                a,b=Vector(shoulder),Vector(elbow)
-                center=a.lerp(b,t)
-                sleeve_ring("Clothing upper stripe %d.%s"%(j,source_side),center,b-a,.050,accent)
         x=sign*.089
         yy=.004+(0 if sign<0 else .013)
         rounded_box("Upper trouser leg."+source_side, (x,yy,.5125), (.135,.151,.245), .032, pants)
@@ -358,13 +235,13 @@ def classify(name, pivots):
         source_side="R"
     anatomy={"L":"R","R":"L"}.get(source_side)
     if anatomy:
-        if name.startswith(("Upper sleeve.","Elbow joint.","Clothing upper stripe ")):
+        if name.startswith(("Upper sleeve.","Elbow joint.","Jacket upper detail ")):
             return pivots["Arm"+anatomy]
-        if name.startswith(("Lower sleeve.","Cuff.")):
+        if name.startswith(("Lower sleeve.","Cuff.","Jacket cuff detail ")):
             return pivots["Elbow"+anatomy]
         if name.startswith(("Palm.","Finger ","Thumb.")):
             return pivots["Hand"+anatomy]
-        if name.startswith(("Upper trouser leg.","Knee joint.")):
+        if name.startswith(("Upper trouser leg.","Knee joint.","Trouser pocket ")):
             return pivots["Leg"+anatomy]
         if name.startswith(("Lower trouser leg.","Trouser hem.")):
             return pivots["Knee"+anatomy]
@@ -451,25 +328,35 @@ def build(character):
     root["face_godot"]="+Z"
     root["up_godot"]="+Y"
     root["nominal_height_m"]=1.4
-    setup_palette(character)
-    build_hair(character)
-    build_face(character)
-    add_clothing_details(character)
-    build_articulated_parts()
+    if character == "Max":
+        build_articulated_parts()
+        build_max_face()
+        build_max_hair()
+        build_max_outfit()
+        eye_distance, eye_height, mouth_height = MAX_EYE_X, MAX_EYE_Z, MAX_MOUTH_Z
+        depth = max_face_depth
+    else:
+        setup_leo_palette()
+        build_leo_hair()
+        build_leo_face()
+        add_leo_clothing_details()
+        build_articulated_parts()
+        eye_distance, eye_height, mouth_height = .052, 1.244, 1.160
+        depth = face_depth
     bpy.data.objects["Head"].name = "Head original"
     source_objects=[obj for obj in bpy.context.scene.objects if obj.type in {"MESH","CURVE"}]
     pivots={}
     pivots["Body"]=make_pivot("Body",root,(0,0,.65))
     pivots["Head"]=make_pivot("Head",pivots["Body"],(0,0,1.05))
-    pivots["MouthSmile"]=make_pivot("MouthSmile",pivots["Head"],(0,face_depth(0,1.160)-.002,1.160))
-    pivots["MouthOpen"]=make_pivot("MouthOpen",pivots["Head"],(0,face_depth(0,1.160)-.001,1.160))
+    pivots["MouthSmile"]=make_pivot("MouthSmile",pivots["Head"],(0,depth(0,mouth_height)-.002,mouth_height))
+    pivots["MouthOpen"]=make_pivot("MouthOpen",pivots["Head"],(0,depth(0,mouth_height)-.001,mouth_height))
     for anatomy,sign in (("L",1),("R",-1)):
-        eye_x=sign*.052
-        eye_y=face_depth(eye_x,1.244)-.002
-        pivots["Eye"+anatomy]=make_pivot("Eye"+anatomy,pivots["Head"],(eye_x,eye_y,1.244))
-        pivots["Pupil"+anatomy]=make_pivot("Pupil"+anatomy,pivots["Eye"+anatomy],(eye_x,eye_y-.009,1.244))
-        pivots["Lid"+anatomy]=make_pivot("Lid"+anatomy,pivots["Head"],(eye_x,eye_y-.015,1.269))
-        pivots["Brow"+anatomy]=make_pivot("Brow"+anatomy,pivots["Head"],(eye_x,face_depth(eye_x,1.285)-.005,1.285))
+        eye_x=sign*eye_distance
+        eye_y=depth(eye_x,eye_height)-.002
+        pivots["Eye"+anatomy]=make_pivot("Eye"+anatomy,pivots["Head"],(eye_x,eye_y,eye_height))
+        pivots["Pupil"+anatomy]=make_pivot("Pupil"+anatomy,pivots["Eye"+anatomy],(eye_x,eye_y-.009,eye_height))
+        pivots["Lid"+anatomy]=make_pivot("Lid"+anatomy,pivots["Head"],(eye_x,eye_y-.015,eye_height+.025))
+        pivots["Brow"+anatomy]=make_pivot("Brow"+anatomy,pivots["Head"],(eye_x,depth(eye_x,eye_height+.041)-.005,eye_height+.041))
         pivots["Arm"+anatomy]=make_pivot("Arm"+anatomy,pivots["Body"],(sign*.174,.006,.977))
         pivots["Elbow"+anatomy]=make_pivot("Elbow"+anatomy,pivots["Arm"+anatomy],(sign*.220,-.002,.847))
         pivots["Hand"+anatomy]=make_pivot("Hand"+anatomy,pivots["Elbow"+anatomy],(sign*.251,-.025,.688))
@@ -492,5 +379,5 @@ def build(character):
     doc=inspect_glb(ASSETS/(character.lower()+".glb"))
     print("EXPORT_FINISHED",character,"grouped_meshes",len(groups))
 
-for character in ("Leo","Mia"):
+for character in ((source_options.character,) if source_options.character else ("Leo", "Max")):
     build(character)

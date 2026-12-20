@@ -5,7 +5,7 @@ extends RefCounted
 ## It only proposes contract actions; the game checks and carries them out.
 
 const MAX_ACTIONS: int = 4
-const ACTORS: Array[String] = ["leo", "mia"]
+const ACTORS: Array[String] = ["leo", "max"]
 
 var _punctuation: RegEx
 var _spaces: RegEx
@@ -32,7 +32,7 @@ func parse(text: String, context: Dictionary, pending: Dictionary = {}) -> Dicti
 		return _result("Could you say that again?", [], pending, false)
 	if phrase in ["hello", "hi", "hey", "good morning", "good afternoon", "good evening"]:
 		return _conversation(phrase, context)
-	if phrase in ["hello leo", "hello mia", "hi leo", "hi mia", "hey leo", "hey mia"]:
+	if phrase in ["hello leo", "hello max", "hi leo", "hi max", "hey leo", "hey max"]:
 		return _result("Hello, teacher.")
 
 	var addressed_to: String = _addressed_actor(phrase)
@@ -151,13 +151,13 @@ func _parse_single(phrase: String) -> Dictionary:
 	if not found.is_empty():
 		return _intent("place", found[1], "here")
 
-	found = _capture(phrase, "^(?:bring|fetch|carry) (.+?) (?:to|over to) (leo|mia)$")
+	found = _capture(phrase, "^(?:bring|fetch|carry) (.+?) (?:to|over to) (leo|max)$")
 	if not found.is_empty():
 		var result: Dictionary = _intent("give", found[1], found[2])
 		result["acquire"] = true
 		return result
 
-	found = _capture(phrase, "^(?:give|hand|pass) (.+?) (?:to|over to) (me|us|the teacher|leo|mia)$")
+	found = _capture(phrase, "^(?:give|hand|pass) (.+?) (?:to|over to) (me|us|the teacher|leo|max)$")
 	if not found.is_empty():
 		var recipient: String = "teacher" if found[2] in ["me", "us", "the teacher"] else found[2]
 		var result: Dictionary = _intent("give", found[1], recipient)
@@ -274,7 +274,7 @@ func _resolve_plan(intents: Array[Dictionary], context: Dictionary) -> Dictionar
 			normalized_intents[index] = intent
 		elif verb == "give":
 			var target_ref: String = str(intent.get("target_text", ""))
-			if target_ref in ["teacher", "leo", "mia"]:
+			if target_ref in ["teacher", "leo", "max"]:
 				target_id = target_ref
 			else:
 				var recipient: Dictionary = _resolve_entity(target_ref, "people", context, verb)
@@ -379,7 +379,7 @@ func _resolve_entity(reference: String, domain: String, context: Dictionary, ver
 	var ids: Array[String] = []
 
 	if domain == "people":
-		for person: String in ["teacher", "leo", "mia"]:
+		for person: String in ["teacher", "leo", "max"]:
 			if _alias_matches(query, person) or query == person:
 				ids.push_back(person)
 	else:
@@ -967,7 +967,7 @@ func _addressed_actor(phrase: String) -> String:
 
 func _strip_address_and_politeness(phrase: String) -> String:
 	var words: PackedStringArray = phrase.split(" ", false)
-	while words.size() > 1 and words[0] in ["hey", "hi", "hello", "leo", "mia", "please"]:
+	while words.size() > 1 and words[0] in ["hey", "hi", "hello", "leo", "max", "please"]:
 		words.remove_at(0)
 	var clean: String = " ".join(words).strip_edges()
 	var prefixes: Array[String] = [

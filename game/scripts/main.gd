@@ -28,6 +28,7 @@ var _in_focus := true
 var _seat := Vector3.ZERO
 var _last_prompt := ""
 var _last_status: Array = []
+var _last_listening: Array = []
 var _test_mode := false
 var _cursor_released := false
 
@@ -107,11 +108,17 @@ func _process(delta: float) -> void:
 		_last_prompt = prompt
 		ui.set_prompt(prompt)
 	var cloud_confirmed: bool = session.using_ai() and str(voice.cloud_status) == "available"
-	var status := [session.active_student, cloud_confirmed, session.busy(), voice.recording,
-		interaction.label(world.held_by("teacher")), _voice_status(cloud_confirmed)]
+	var speaker: String = voice.current_speaker()
+	var status := [session.active_student if speaker.is_empty() else speaker, cloud_confirmed,
+		session.busy(), voice.recording, interaction.label(world.held_by("teacher")),
+		_voice_status(cloud_confirmed), not speaker.is_empty(), voice.is_replay()]
 	if status != _last_status:
 		_last_status = status
-		ui.set_status(status[0], status[1], status[2], status[3], status[4], status[5])
+		ui.set_status(status[0], status[1], status[2], status[3], status[4], status[5], status[6], status[7])
+	var listening: Array = session.listening_state()
+	if listening != _last_listening:
+		_last_listening = listening
+		ui.set_listening(listening[0], listening[1], listening[2])
 
 
 func _voice_status(cloud_confirmed: bool) -> String:
@@ -186,7 +193,7 @@ func _shortcut(code: int) -> bool:
 			match action:
 				"present": slides.set_active(not slides.active)
 				"seat": _seat_toggle()
-				"leo", "mia": session.active_student = action
+				"leo", "max": session.active_student = action
 		KEY_F:
 			_seat_toggle()
 		KEY_T:
@@ -202,7 +209,7 @@ func _shortcut(code: int) -> bool:
 		KEY_Q:
 			_ask()
 		KEY_TAB:
-			session.active_student = "mia" if session.active_student == "leo" else "leo"
+			session.active_student = "max" if session.active_student == "leo" else "leo"
 		KEY_ENTER, KEY_KP_ENTER:
 			_begin_text()
 		KEY_SPACE:
@@ -211,6 +218,8 @@ func _shortcut(code: int) -> bool:
 			session.hint()
 		KEY_J:
 			session.repeat()
+		KEY_K:
+			session.toggle_reply_text()
 		KEY_C:
 			if voice.recording_trigger == "pointer":
 				session.cancel_recording()
@@ -256,6 +265,8 @@ func _command(action: String) -> void:
 			session.hint()
 		"repeat":
 			session.repeat()
+		"reply_text":
+			session.toggle_reply_text()
 		"history":
 			ui.show_history(session.history.duplicate(true), session.lesson_attempts())
 		"mic_start":
@@ -287,7 +298,7 @@ func _option(key: String, value: Variant) -> void:
 		if key == "ai":
 			session.cancel_service_requests()
 		elif key == "voice":
-			session.stop_response_audio()
+			session.stop_response_audio(true)
 	_save_options()
 
 
@@ -326,7 +337,7 @@ func _seat_blocked(message: String) -> void:
 
 func _ask() -> void:
 	var target: String = interaction.selected()
-	if target in ["leo", "mia"]:
+	if target in ["leo", "max"]:
 		session.active_student = target
 	session.give_floor()
 
@@ -368,7 +379,7 @@ func _select_audio_device(key: String, device: String) -> void:
 		session.cancel_recording()
 		selected = voice.set_input_device(device)
 	else:
-		session.stop_response_audio()
+		session.stop_response_audio(true)
 		selected = voice.set_output_device(device)
 	if selected:
 		_options[key] = device

@@ -123,7 +123,7 @@ func go():
 	show.pressed=false
 	root.push_input(show)
 	await press(KEY_TAB)
-	test(lesson.active_student=="mia","choose Mia")
+	test(lesson.active_student=="max","choose Max")
 	await press(KEY_ESCAPE)
 	test(scene.ui.is_menu(),"menu opens")
 	await advance(18)

@@ -116,7 +116,7 @@ class Lesson:
         if not phrase or phrase != " ".join(text.split()):
             raise RequestError("Provide one short phrase of at most 12 words.")
         if actor not in ACTORS:
-            raise RequestError("Actor must be leo or mia.")
+            raise RequestError("Actor must be leo or max.")
         if type(speed) not in (int, float) or not math.isfinite(speed) or not 0.25 <= speed <= 1.5:
             raise RequestError("Speed must be between 0.25 and 1.5.")
         audio = self.api.speak(phrase, actor, speed)
@@ -137,7 +137,9 @@ class Lesson:
 
 
 class LessonServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = False
+    # On Linux a just-closed HTTPS proxy connection can outlive a service
+    # restart in TIME_WAIT. Keep exclusive binding on Windows.
+    allow_reuse_address = os.name == "posix"
     daemon_threads = True
 
     def __init__(self, port, session_token, api):

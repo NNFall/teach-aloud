@@ -26,7 +26,7 @@ const TARGET_INFO := {
 	"board": ["board", "whiteboard", "screen"],
 	"laptop": ["laptop", "computer", "my laptop"],
 	"leo": ["Leo"],
-	"mia": ["Mia"],
+	"max": ["Max"],
 	"door": ["door"],
 	"window": ["window", "classroom window"],
 	"floor": ["floor", "ground"],

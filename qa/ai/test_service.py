@@ -67,7 +67,7 @@ def sample_context():
         "pointed": "",
         "selected": "",
         "students": [{"id": "leo", "holding": "", "position": "desk_1",
-                      "visible_items": ["blue_box", "red_box"]}, {"id": "mia", "holding": ""}],
+                      "visible_items": ["blue_box", "red_box"]}, {"id": "max", "holding": ""}],
         "items": [{"id": "blue_box", "name": "blue box", "holder": "", "position": "shelf"},
                   {"id": "red_box", "name": "red box", "holder": "", "position": "shelf"}],
         "targets": ["teacher_desk", "desk_1", "shelf", "corner_1", "corner_2", "door", "teacher"],
@@ -174,20 +174,20 @@ class TestService(unittest.TestCase):
 
         def voice_turn(wav, scene, slide):
             self.api.calls.append(("realtime", wav, scene, slide))
-            return ({"actor": "mia", "speech": "It looks blue.", "actions": []},
-                    "Mia, what color is it?", False)
+            return ({"actor": "max", "speech": "It looks blue.", "actions": []},
+                    "Max, what color is it?", False)
 
         self.api.voice_turn = voice_turn
         status, result = request(self.port, "/turn", {"audio": encoded(audio), "context": context,
                                                          "slide_image": encoded(image)})
         self.assertEqual(status, 200)
         self.assertEqual(result["source"], "cloud")
-        self.assertEqual(result["actor"], "mia")
-        self.assertEqual(result["transcript"], "Mia, what color is it?")
+        self.assertEqual(result["actor"], "max")
+        self.assertEqual(result["transcript"], "Max, what color is it?")
         self.assertEqual(self.api.calls, [("realtime", audio, context, image)])
 
     def test_speak_and_slide(self):
-        status, result = request(self.port, "/speak", {"text": "Which one?", "actor": "mia"})
+        status, result = request(self.port, "/speak", {"text": "Which one?", "actor": "max"})
         self.assertEqual(status, 200)
         with wave.open(io.BytesIO(base64.b64decode(result["audio"])), "rb") as audio:
             self.assertEqual((audio.getsampwidth(), audio.getnchannels(), audio.getframerate()),
@@ -195,7 +195,7 @@ class TestService(unittest.TestCase):
         status, result = request(self.port, "/slide", {"image": encoded(shape_image())})
         self.assertEqual(status, 200)
         self.assertTrue(result["question"].endswith("?"))
-        self.assertEqual(self.api.calls[0], ("speak", "Which one?", "mia", 0.7))
+        self.assertEqual(self.api.calls[0], ("speak", "Which one?", "max", 0.7))
         self.assertEqual(self.api.calls[1][2], shape_image())
 
     def test_invalid_requests_never_reach_openai(self):
@@ -203,9 +203,9 @@ class TestService(unittest.TestCase):
                          400)
         self.assertEqual(request(self.port, "/turn", {"audio": "AA==", "context": {}})[0], 400)
         self.assertEqual(request(self.port, "/slide", {"image": "AA=="})[0], 400)
-        self.assertEqual(request(self.port, "/speak", {"actor": "mia", "text": "Hi. How are you?"})[0],
+        self.assertEqual(request(self.port, "/speak", {"actor": "max", "text": "Hi. How are you?"})[0],
                          400)
-        self.assertEqual(request(self.port, "/speak", {"actor": "mia", "text": "Hi.", "speed": True})[0],
+        self.assertEqual(request(self.port, "/speak", {"actor": "max", "text": "Hi.", "speed": True})[0],
                          400)
         self.assertEqual(request(self.port, "/turn", {"text": "Hi.", "context": {"big": "a" * 40000}})[0],
                          413)
@@ -267,6 +267,34 @@ class TestAmbiguityChecks(unittest.TestCase):
         result = model_turn(text, actions, context)
         self.assertEqual((result["speech"], result["actions"]), (question, []))
 
+    def test_spoken_labels_resolve_to_unique_classroom_ids(self):
+        context = sample_context()
+        context["items"][0].update(label="blue box", aliases=["blue box", "blue one", "box"])
+        context["items"][1].update(label="red box", aliases=["red box", "red one", "box"])
+        context["targets"][0] = {"id": "teacher_desk", "label": "teacher's desk", "aliases": ["my desk"]}
+        context["students"][1]["visible_items"] = ["cube", "motor"]
+        for destination in ("teacher's desk", "my desk", "teacher_desk", "teacher’s desk"):
+            proposed = [{"verb": "take", "object": "blue box", "target": ""},
+                        {"verb": "place", "object": "Blue  Box", "target": destination}]
+            result = turn_result({"actor": "max", "speech": "Okay.", "actions": proposed},
+                                 "Max, take the blue box and put it on my desk.", context)
+            self.assertEqual(result["actions"], [self.blue, self.blue_to_desk])
+            self.assertEqual(result["actor"], "max")
+            self.assertEqual(proposed[0]["object"], "blue box")
+        self.assert_clarification("Take the blue box.", [dict(self.red, object="red one")],
+                                  context, "Which one?")
+        self.assert_clarification("Take the box.", [dict(self.blue, object="box")],
+                                  context, "Which one?")
+
+    def test_ambiguous_label_or_wrong_domain_rejects_the_whole_plan(self):
+        context = sample_context()
+        context["targets"] += [{"id": "table_1", "aliases": ["table"]},
+                               {"id": "table_2", "aliases": ["table"]}]
+        for target in ("table", "blue box", "unknown", "", None):
+            self.assertEqual(allowed_actions([self.blue, dict(self.blue_to_desk, target=target)], context), [])
+        self.assertEqual(allowed_actions([dict(self.blue, object="table 1")], context), [])
+        self.assertEqual(allowed_actions([dict(self.blue, target="desk_1")], context), [])
+
     def test_named_box_preserves_correct_chain_and_rejects_wrong_one(self):
         text = "Leo, take the blue box and put it on my desk."
         context = sample_context()
@@ -293,7 +321,7 @@ class TestAmbiguityChecks(unittest.TestCase):
     def test_generic_box_uses_only_relevant_history(self):
         context = sample_context()
         context["history"] = [{"actor": "leo", "text": "Hi there."},
-                              {"actor": "mia", "text": "The red box has screws."}]
+                              {"actor": "max", "text": "The red box has screws."}]
         self.assert_clarification("Take the box and put it on my desk.",
                                   [self.red, self.red_to_desk], context, "Which one?")
         context["history"].append({"actor": "leo", "text": "The blue box is by the window."})
@@ -306,7 +334,7 @@ class TestAmbiguityChecks(unittest.TestCase):
 
     def test_item_availability_possession_and_specific_instructions(self):
         context = sample_context()
-        for text in ("Take my box.", "Take Mia's box.", "Take the box by the window.",
+        for text in ("Take my box.", "Take Max's box.", "Take the box by the window.",
                      "Take the box, on the teacher's desk.", "Take a box."):
             with self.subTest(text=text):
                 self.assert_plan(text, [self.red], context)

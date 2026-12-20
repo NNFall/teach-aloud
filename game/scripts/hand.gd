@@ -10,7 +10,13 @@ var _held_size = Vector3(0.08, 0.08, 0.08)
 
 
 func _ready() -> void:
-	_skin = _material(Color(0.72, 0.47, 0.34), 0.82)
+	_skin = _material(Color("c69a84"), 0.88)
+	_skin.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT_WRAP
+	# A small warm fill keeps the close-up hand legible when the held prop or
+	# the room's directional light puts it in shadow. It remains lit by the room.
+	_skin.emission_enabled = true
+	_skin.emission = Color("d3a18a")
+	_skin.emission_energy_multiplier = 0.42
 	_sleeve = _material(Color(0.18, 0.29, 0.39), 0.82)
 	_cuff = _material(Color(0.75, 0.79, 0.77), 0.86)
 	_parts = Node3D.new()
@@ -40,8 +46,8 @@ func _oval(part_name: String, center: Vector3, size: Vector3, material: Material
 	var mesh = SphereMesh.new()
 	mesh.radius = 0.5
 	mesh.height = 1.0
-	mesh.radial_segments = 24
-	mesh.rings = 12
+	mesh.radial_segments = 12
+	mesh.rings = 6
 	var part = MeshInstance3D.new()
 	part.name = part_name
 	part.mesh = mesh
@@ -60,14 +66,38 @@ func _limb(part_name: String, start: Vector3, end: Vector3, width: float, depth:
 	oval.quaternion = Quaternion(Vector3.UP, (end - start).normalized())
 
 
+func _band(part_name: String, start: Vector3, end: Vector3, width: float, depth: float, material: Material) -> void:
+	var mesh = CylinderMesh.new()
+	mesh.top_radius = 0.5
+	mesh.bottom_radius = 0.5
+	mesh.height = start.distance_to(end)
+	mesh.radial_segments = 12
+	var part = MeshInstance3D.new()
+	part.name = part_name
+	part.mesh = mesh
+	part.material_override = material
+	part.position = (start + end) * 0.5
+	part.scale = Vector3(width, 1.0, depth)
+	part.quaternion = Quaternion(Vector3.UP, (end - start).normalized())
+	part.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_parts.add_child(part)
+
+
 func _build_hand() -> void:
-	# Intersecting smooth pieces prevent visible seams at the wrist and knuckles.
-	_limb("Sleeve", Vector3(0.24, -0.29, 0.09), Vector3(0.065, -0.075, 0.012), 0.095, 0.090, _sleeve)
-	_limb("Cuff", Vector3(0.081, -0.095, 0.018), Vector3(0.051, -0.058, 0.005), 0.086, 0.079, _cuff)
-	_limb("Wrist", Vector3(0.061, -0.070, 0.009), Vector3(0.035, -0.035, 0.000), 0.058, 0.048, _skin)
-	_oval("Palm", Vector3(0.018, -0.021, 0.000), Vector3(0.075, 0.082, 0.046), _skin)
+	# The right thumb sits on the inner (left) side as seen by the teacher.
+	# Overlapping segments keep the low-poly joints closed at close range.
+	_limb("Sleeve", Vector3(0.24, -0.29, 0.09), Vector3(0.070, -0.080, 0.013), 0.090, 0.075, _sleeve)
+	_band("Cuff", Vector3(0.083, -0.096, 0.019), Vector3(0.065, -0.074, 0.011), 0.076, 0.066, _cuff)
+	_limb("Wrist", Vector3(0.070, -0.081, 0.012), Vector3(0.039, -0.042, 0.000), 0.048, 0.037, _skin)
+	_oval("Palm", Vector3(0.018, -0.024, 0.000), Vector3(0.061, 0.080, 0.033), _skin)
+	var lengths = [0.040, 0.047, 0.044, 0.036]
 	for index in range(4):
-		var x = -0.014 + float(index) * 0.017
-		var length = 0.044 - absf(float(index) - 1.5) * 0.003
-		_limb("Finger%d" % index, Vector3(x, -0.010, -0.003), Vector3(x - 0.002, length - 0.014, -0.010), 0.017, 0.019, _skin)
-	_limb("Thumb", Vector3(0.048, -0.025, -0.001), Vector3(0.057, 0.011, -0.015), 0.024, 0.023, _skin)
+		var x = -0.008 + float(index) * 0.017
+		var tip_x = x + (float(index) - 1.5) * 0.002
+		var knuckle = Vector3(x, -0.001, -0.002)
+		var joint = Vector3(tip_x, lengths[index] * 0.52, -0.009)
+		var tip = Vector3(tip_x - 0.001, lengths[index] - 0.006, -0.017)
+		_limb("Finger%dBase" % index, knuckle, joint, 0.014, 0.016, _skin)
+		_limb("Finger%dTip" % index, joint, tip, 0.013, 0.015, _skin)
+	_limb("ThumbBase", Vector3(-0.006, -0.025, 0.000), Vector3(-0.026, -0.006, -0.004), 0.021, 0.021, _skin)
+	_limb("ThumbTip", Vector3(-0.026, -0.006, -0.004), Vector3(-0.031, 0.017, -0.013), 0.018, 0.019, _skin)

@@ -23,7 +23,7 @@ var _clarifications: Dictionary = {}
 var _queued_turn: Dictionary = {}
 var _plans: Dictionary = {}
 var _last_teacher_event: Dictionary = {}
-var _last_replies: Dictionary = {}
+var _latest_reply: Dictionary = {}
 var _speech: Dictionary = {}
 var _replies: Array[Dictionary] = []
 var _slide_request: Dictionary = {}
@@ -109,9 +109,11 @@ func cancel_recording() -> void:
 		voice.cancel_recording()
 
 
-func stop_response_audio() -> void:
-	voice.stop_audio()
+func stop_response_audio(show_interrupted: bool = false) -> void:
+	if show_interrupted and not _speech.is_empty():
+		_show_text_reply(str(_speech["actor"]), str(_speech["text"]))
 	_speech.clear()
+	voice.stop_audio()
 
 
 func cancel_service_requests() -> void:
@@ -126,7 +128,7 @@ func tick() -> void:
 	if _replies.is_empty() or _awaiting_voice():
 		return
 	var next: Dictionary = _replies.pop_front()
-	_deliver_now(str(next["actor"]), str(next["text"]), bool(next["force_text"]), str(next["mode"]))
+	_deliver_now(str(next["actor"]), str(next["text"]), str(next["mode"]))
 
 
 func give_floor() -> void:
@@ -154,15 +156,15 @@ func give_floor() -> void:
 
 func _test_question(actor: String, page: Dictionary) -> void:
 	if bool(page.get("active", false)):
-		_deliver(actor, str(page.get("question", SLIDES.DEFAULT_QUESTION)), false, "question")
+		_deliver(actor, str(page.get("question", SLIDES.DEFAULT_QUESTION)), "question")
 		return
 	var held: String = world.held_by("teacher")
 	if not held.is_empty() and held in _visible_items(actor):
-		_deliver(actor, "What is that for?", false, "question")
+		_deliver(actor, "What is that for?", "question")
 	elif world.items.has(interaction.pointed) and interaction.pointed in _visible_items(actor):
-		_deliver(actor, "How do we use that?", false, "question")
+		_deliver(actor, "How do we use that?", "question")
 	else:
-		_deliver(actor, "What are we making today?", false, "question")
+		_deliver(actor, "What are we making today?", "question")
 
 
 func hint() -> void:
@@ -184,19 +186,39 @@ func hint() -> void:
 
 
 func repeat() -> void:
+	if str(voice.last_spoken_actor()).is_empty():
+		ui.notify("Пока нечего повторить. Сначала послушайте реплику ученика.")
+		return
+	if not bool(options.get("voice", true)):
+		ui.notify("Включите озвучку в настройках, чтобы повторить реплику.")
+		return
 	if not _accept_input():
 		return
-	if not _test_mode and not _require_service():
+	if not _speech.is_empty() or not voice.replay_last():
+		ui.notify("Сейчас звучит или готовится другая реплика. Дождитесь её окончания.")
+
+
+func toggle_reply_text() -> void:
+	if _latest_reply.is_empty():
+		ui.notify("Дождитесь реплики ученика. Её текст можно будет открыть клавишей K.")
 		return
-	var last := str(_last_replies.get(active_student, ""))
-	if last.is_empty():
-		ui.notify("У этого ученика ещё не было реплики.")
+	if ui.has_speech_text():
+		ui.hide_speech()
 		return
-	_deliver(active_student, last, false, "repeat")
+	ui.say(str(_latest_reply["actor"]), str(_latest_reply["text"]), 0.0)
+
+
+func listening_state() -> Array:
+	var repeat_actor: String = voice.last_spoken_actor()
+	var can_repeat: bool = (
+		bool(options.get("voice", true)) and not voice.busy and not voice.recording
+		and _speech.is_empty() and _queued_turn.is_empty() and _slide_request.is_empty()
+	)
+	return [repeat_actor, str(_latest_reply.get("actor", "")), can_repeat]
 
 
 func busy() -> bool:
-	return not _queued_turn.is_empty() or not _slide_request.is_empty() or students.is_busy(active_student)
+	return not _speech.is_empty() or not _queued_turn.is_empty() or not _slide_request.is_empty() or students.is_busy(active_student)
 
 
 func using_ai() -> bool:
@@ -278,7 +300,7 @@ func _accept_input() -> bool:
 
 func _called_student(text: String) -> String:
 	var lower := text.to_lower().strip_edges()
-	for actor in ["leo", "mia"]:
+	for actor in ["leo", "max"]:
 		if lower == actor or lower.begins_with(actor + ",") or lower.begins_with(actor + " ") or lower.begins_with(actor + ":"):
 			return actor
 	return ""
@@ -315,35 +337,34 @@ func _receive_turn(data: Dictionary) -> void:
 	if kind == "hint" or kind == "question":
 		if not spoken.is_empty() and kind == "hint":
 			_has_hint = true
-		_deliver(actor, spoken, kind == "hint", kind)
+		_deliver(actor, spoken, kind)
 		return
 	var actions: Variant = data.get("actions", [])
 	if actions is Array and actions.is_empty() and spoken.ends_with("?"):
 		_clarifications[actor] = {"question": spoken, "request": input}
 	else:
 		_clarifications.erase(actor)
-	_respond(actor, spoken, actions, not transcribed, "cloud")
+	_respond(actor, spoken, actions, "cloud")
 
 
 func _test_text(text: String, context: Dictionary, actor: String) -> void:
 	var data: Dictionary = _test_commands.parse(text, context, _clarifications.get(actor, {}))
 	_clarifications[actor] = data.get("pending", {})
-	_respond(actor, str(data.get("reply", "")), data.get("actions", []), true, "test")
+	_respond(actor, str(data.get("reply", "")), data.get("actions", []), "test")
 
 
-func _respond(actor: String, speech: String, actions: Variant, text_mode: bool, mode: String) -> void:
+func _respond(actor: String, speech: String, actions: Variant, mode: String) -> void:
 	if not _validate_actions(actions):
 		ui.notify("Сервер предложил действие, которого нет в сцене.", 5.0)
 		return
 	if actions.is_empty():
-		_deliver(actor, speech, text_mode, mode)
+		_deliver(actor, speech, mode)
 		return
 	var only_stop: bool = actions.size() == 1 and str(actions[0]["verb"]) == "stop"
 	if students.is_busy(actor) and not only_stop:
 		ui.notify("Ученик ещё выполняет предыдущее действие.", 5.0)
 		return
-	_plans[actor] = {"actions": actions.duplicate(true), "remaining": actions.duplicate(true), "speech": speech,
-		"text": text_mode, "mode": mode}
+	_plans[actor] = {"actions": actions.duplicate(true), "remaining": actions.duplicate(true), "speech": speech, "mode": mode}
 	_continue_plan(actor)
 
 
@@ -432,7 +453,7 @@ func _finish_plan(actor: String, success: bool, message: String) -> void:
 	_last_teacher_event = {"type": "action_result", "actor": actor, "verb": last["verb"],
 		"object": last["object"], "target": last["target"], "ok": success, "reason": message}
 	if success or _test_mode:
-		_deliver(actor, phrase, bool(plan["text"]), str(plan["mode"]))
+		_deliver(actor, phrase, str(plan["mode"]))
 	else:
 		var report := "Действие не выполнено."
 		if not message.is_empty():
@@ -453,7 +474,7 @@ func _receive_analysis(data: Dictionary) -> void:
 		ui.notify("Сервер не вернул вопрос по слайду.", 5.0)
 		return
 	slides.set_analysis(index, str(data.get("description", "")), question)
-	_deliver(str(request["actor"]), question, false, "question")
+	_deliver(str(request["actor"]), question, "question")
 
 
 func _current_slide_request(request: Dictionary) -> bool:
@@ -461,41 +482,48 @@ func _current_slide_request(request: Dictionary) -> bool:
 		and int(slides.context().get("index", 0)) == int(request["index"])
 
 
-func _deliver(actor: String, raw_text: String, force_text: bool, mode: String) -> void:
+func _deliver(actor: String, raw_text: String, mode: String) -> void:
 	var text := raw_text.strip_edges()
 	if text.is_empty():
 		ui.notify("Сервер не вернул реплику.", 5.0)
 		return
 	if _awaiting_voice() or not _replies.is_empty():
-		_replies.push_back({"actor": actor, "text": text, "force_text": force_text, "mode": mode})
+		_replies.push_back({"actor": actor, "text": text, "mode": mode})
 		return
-	_deliver_now(actor, text, force_text, mode)
+	_deliver_now(actor, text, mode)
 
 
 func _awaiting_voice() -> bool:
-	return voice.recording or voice.busy or not _speech.is_empty() or not _queued_turn.is_empty()
+	return voice.recording or voice.busy or voice.playing_speech() or not _speech.is_empty() or not _queued_turn.is_empty()
 
 
-func _deliver_now(actor: String, text: String, force_text: bool, mode: String) -> void:
-	_last_replies[actor] = text
+func _deliver_now(actor: String, text: String, mode: String) -> void:
+	_latest_reply.clear()
+	ui.hide_speech()
 	_remember("hint" if mode == "hint" else "student", text, actor, mode)
 	var spoken: bool = bool(options.get("voice", true)) and using_ai() and voice.can_speak
-	var already_visible := force_text or not spoken
-	if already_visible:
-		ui.say(actor, text, 5.0)
 	if spoken:
-		_speech = {"actor": actor, "text": text, "visible": already_visible}
+		_speech = {"actor": actor, "text": text}
 		voice.speak(actor, text, clampf(float(options.get("speed", 0.62)), 0.25, 1.5))
 	else:
+		_show_text_reply(actor, text)
 		students.set_speaking(actor, true)
 		get_tree().create_timer(1.0, false).timeout.connect(students.set_speaking.bind(actor, false))
 
 
+func _show_text_reply(actor: String, text: String) -> void:
+	_latest_reply = {"actor": actor, "text": text}
+	ui.say(actor, text, 8.0)
+
+
 func _speech_started(actor: String) -> void:
 	students.set_speaking(actor, true)
-	if not _speech.is_empty() and bool(options.get("subtitles", false)) and not bool(_speech["visible"]):
-		ui.say(actor, str(_speech["text"]), 6.0)
-		_speech["visible"] = true
+	if _speech.is_empty():
+		return
+	var text := str(_speech["text"])
+	_latest_reply = {"actor": actor, "text": text}
+	if bool(options.get("subtitles", false)):
+		ui.say(actor, text, maxf(5.0, voice.speech_length() + 1.0))
 
 
 func _speech_ended(actor: String) -> void:
@@ -512,8 +540,7 @@ func _voice_failed(kind: String, message: String) -> void:
 	elif kind == "mic" and str(_queued_turn.get("kind", "")) == "audio":
 		_queued_turn.clear()
 	elif kind == "speak" and not _speech.is_empty():
-		if not bool(_speech["visible"]):
-			ui.say(str(_speech["actor"]), str(_speech["text"]), 6.0)
+		_show_text_reply(str(_speech["actor"]), str(_speech["text"]))
 		_speech.clear()
 	elif kind == "slide":
 		_slide_request.clear()

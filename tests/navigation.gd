@@ -111,10 +111,10 @@ func _test() -> void:
 		return
 
 	world.release_item("blue_box", Vector3(-2.87, 0.005, 4.25))
-	manager.execute("mia", [{"verb": "take", "object": "blue_box"}, {"verb": "give", "object": "blue_box", "target": "teacher"}])
-	result = await _result("mia")
+	manager.execute("max", [{"verb": "take", "object": "blue_box"}, {"verb": "give", "object": "blue_box", "target": "teacher"}])
+	result = await _result("max")
 	if not result.get("ok", false) or world.held_by("teacher") != "blue_box":
-		_bad("Mia give to teacher %s" % result)
+		_bad("Max give to teacher %s" % result)
 		return
 
 	manager.execute("leo", [{"verb": "sit"}])
@@ -128,13 +128,13 @@ func _test() -> void:
 		_bad("Leo stand %s" % result)
 		return
 
-	manager.set_hand("mia", true)
+	manager.set_hand("max", true)
 	await _frames(55)
-	var raised_arm := manager.actors["mia"].find_child("ArmR", true, false) as Node3D
+	var raised_arm := manager.actors["max"].find_child("ArmR", true, false) as Node3D
 	if raised_arm == null or raised_arm.rotation.x > -2.0:
-		_bad("Mia arm animation")
+		_bad("Max arm animation")
 		return
-	manager.set_hand("mia", false)
+	manager.set_hand("max", false)
 
 	manager.execute("leo", [{"verb": "move", "target": "corner_2"}])
 	await _frames(16)
@@ -151,7 +151,7 @@ func _test() -> void:
 	if not await _test_passing():
 		return
 
-	print("PASS: default + moved blue box, both corners, red stays, teacher reservation, Mia handoff, sit/stand, raise, cancellation, and two moving pupils.")
+	print("PASS: default + moved blue box, both corners, red stays, teacher reservation, Max handoff, sit/stand, raise, cancellation, and two moving pupils.")
 	quit(0)
 
 
@@ -379,25 +379,25 @@ func _against_furniture(point: Vector3) -> bool:
 
 func _test_passing() -> bool:
 	var leo: Node3D = manager.actors["leo"]
-	var mia: Node3D = manager.actors["mia"]
+	var max_pupil: Node3D = manager.actors["max"]
 	# Stage two independent orders from opposite ends of the aisle.
 	leo.position = Vector3(0.04, 0.0065, -1.38)
-	mia.position = Vector3(0.04, 0.0065, 1.50)
+	max_pupil.position = Vector3(0.04, 0.0065, 1.50)
 	world._targets["qa_aisle_front"] = Vector3(0.04, 0.0065, -1.80)
 	world._targets["qa_aisle_rear"] = Vector3(0.04, 0.0065, 3.80)
 	await physics_frame
 	manager.execute("leo", [{"verb": "move", "target": "qa_aisle_rear"}])
-	manager.execute("mia", [{"verb": "move", "target": "qa_aisle_front"}])
+	manager.execute("max", [{"verb": "move", "target": "qa_aisle_front"}])
 	var nearest: float = INF
 	for _frame in 2100:
 		await physics_frame
-		nearest = minf(nearest, leo.global_position.distance_to(mia.global_position))
+		nearest = minf(nearest, leo.global_position.distance_to(max_pupil.global_position))
 		if outcomes.size() == 2:
 			break
 	var leo_result := _consume("leo")
-	var mia_result := _consume("mia")
-	if not leo_result.get("ok", false) or not mia_result.get("ok", false) or nearest < 0.412 or nearest > 1.30:
-		_bad("simultaneous movement: Leo %s, Mia %s; closest %.3f m" % [leo_result, mia_result, nearest])
+	var max_result := _consume("max")
+	if not leo_result.get("ok", false) or not max_result.get("ok", false) or nearest < 0.412 or nearest > 1.30:
+		_bad("simultaneous movement: Leo %s, Max %s; closest %.3f m" % [leo_result, max_result, nearest])
 		return false
 	print("independent routes: closest pupil separation %.3f m" % nearest)
 	return true

@@ -28,8 +28,8 @@ Every request uses `X-Leo-Token`. Send POST bodies as `application/json`.
 
 Audio uses base64 WAV PCM16. A recorded turn supports mono or stereo at
 8–48 kHz, for up to 30 seconds. Audio returned by `/speak` is mono at 24 kHz.
-Image fields use base64 PNG. The actor is `leo` or `mia` and each action
-contains `verb`, `object` and `target`. Speed defaults to 0.7.
+Image fields use base64 PNG. The actor is `leo` or `max` and each action
+contains `verb`, `object` and `target`. The server defaults to a speech speed of 0.7. The game requests 0.62 for listening practice. Leo uses the cedar voice and Max uses ash. Replaying a reply reuses the captured sound without a new server request.
 
 The game sends a completed microphone recording after the user releases the
 push-to-talk button. The backend submits it to OpenAI Realtime via the official
