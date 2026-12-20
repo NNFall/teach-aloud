@@ -1,0 +1,1114 @@
+extends CanvasLayer
+
+signal submitted(text: String)
+signal option(key: String, value: Variant)
+signal command(action: String)
+
+const PAPER = Color(0.12, 0.22, 0.19, 1.0)
+const MUTED = Color(0.34, 0.42, 0.37, 1.0)
+const MINT = Color(0.10, 0.38, 0.30, 1.0)
+const AMBER = Color(0.68, 0.39, 0.16, 1.0)
+const PANEL = Color(0.985, 0.975, 0.935, 0.97)
+const PANEL_LIGHT = Color(0.985, 0.975, 0.935, 0.98)
+const LIGHT_TEXT = Color(0.985, 0.98, 0.94, 1.0)
+
+
+class StatusDot:
+	extends Control
+	var tint: Color = Color(0.67, 0.43, 0.19, 1.0)
+	func _draw() -> void:
+		draw_circle(Vector2(5, 5), 4.0, tint)
+
+
+class MicrophoneGlyph:
+	extends Control
+	func _draw() -> void:
+		var color = Color(0.98, 0.98, 0.94, 1.0)
+		draw_line(Vector2(9, 3), Vector2(9, 10), color, 4.0, true)
+		draw_arc(Vector2(9, 9), 6.0, 0.0, PI, 18, color, 1.5, true)
+		draw_line(Vector2(9, 15), Vector2(9, 18), color, 1.5, true)
+		draw_line(Vector2(5, 18), Vector2(13, 18), color, 1.5, true)
+
+var _root: Control
+var _crosshair: Control
+var _actor_label: Label
+var _connection_label: Label
+var _held_label: Label
+var _slide_label: Label
+var _slide_separator: Control
+var _status_dot: StatusDot
+var _mic_button: Button
+var _mic_held: bool = false
+var _prompt_label: Label
+var _prompt_center: CenterContainer
+var _hints_center: CenterContainer
+var _toast_panel: PanelContainer
+var _toast_label: Label
+var _speech_panel: PanelContainer
+var _speech_name: Label
+var _speech_label: Label
+var _text_panel: PanelContainer
+var _text_input: LineEdit
+var _menu_overlay: Control
+var _pages: Dictionary = {}
+var _current_page: String = "pause"
+var _history_body: RichTextLabel
+var _history_recap = preload("res://scripts/recap.gd").new()
+var _lesson_rows: Array = []
+var _history_summary: Label
+var _history_dictionary_status: Label
+var _history_words_action: Button
+var _history_words_result: RichTextLabel
+var _history_picker: FileDialog
+var _ai_toggle: CheckButton
+var _voice_toggle: CheckButton
+var _subtitles_toggle: CheckButton
+var _input_select: OptionButton
+var _output_select: OptionButton
+var _privacy_label: Label
+var _speed_slider: HSlider
+var _speed_value: Label
+var _sensitivity_slider: HSlider
+var _sensitivity_value: Label
+
+var _options: Dictionary = {
+	"ai": false,
+	"voice": false,
+	"subtitles": false,
+	"speed": 0.8,
+	"sensitivity": 0.002,
+	"input_device": "Default",
+	"output_device": "Default"
+}
+var _actor: String = "leo"
+var _connected: bool = false
+var _busy: bool = false
+var _recording: bool = false
+var _voice_state: String = "unavailable"
+var _held: String = ""
+var _menu_open: bool = false
+var _editing: bool = false
+var _syncing: bool = false
+var _toast_generation: int = 0
+var _speech_generation: int = 0
+var _hints_generation: int = 0
+var _shortcut_window_active: bool = false
+var _force_shortcuts: bool = false
+var _has_context: bool = false
+var _restore_hints_after_help: bool = false
+
+
+func setup() -> void:
+	if is_instance_valid(_root):
+		return
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	_root = Control.new()
+	_root.name = "TeachAloudHUD"
+	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_root)
+	_fill(_root)
+	_build_top_bar()
+	_build_crosshair()
+	_build_bottom_bar()
+	_build_toast()
+	_build_speech()
+	_build_text_entry()
+	_build_menu()
+	_refresh_status()
+	set_slide(false, 0, 0, "")
+	_start_hints_period()
+
+
+func _fill(control: Control) -> void:
+	control.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+
+
+func _style(background: Color, radius: int = 12, border: Color = Color(0, 0, 0, 0), border_width: int = 0, padding: int = 10) -> StyleBoxFlat:
+	var result = StyleBoxFlat.new()
+	result.bg_color = background
+	result.set_corner_radius_all(radius)
+	result.border_color = border
+	result.set_border_width_all(border_width)
+	result.content_margin_left = padding
+	result.content_margin_right = padding
+	result.content_margin_top = padding
+	result.content_margin_bottom = padding
+	return result
+
+
+func _panel(background: Color, padding: int = 10, radius: int = 12) -> PanelContainer:
+	var panel = PanelContainer.new()
+	var box = _style(background, radius, Color(0.45, 0.55, 0.47, 0.36), 1, padding)
+	box.shadow_color = Color(0.10, 0.18, 0.13, 0.12)
+	box.shadow_size = 3
+	box.shadow_offset = Vector2(0, 2)
+	panel.add_theme_stylebox_override("panel", box)
+	return panel
+
+
+func _label(text: String, size: int = 15, color: Color = PAPER) -> Label:
+	var label = Label.new()
+	label.text = text
+	label.add_theme_font_size_override("font_size", size)
+	label.add_theme_color_override("font_color", color)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return label
+
+
+func _button(text: String, primary: bool = false) -> Button:
+	var button = Button.new()
+	button.text = text
+	button.custom_minimum_size.y = 39
+	button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	button.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	button.add_theme_font_size_override("font_size", 15)
+	var ink = LIGHT_TEXT if primary else PAPER
+	button.add_theme_color_override("font_color", ink)
+	button.add_theme_color_override("font_hover_color", ink)
+	button.add_theme_color_override("font_pressed_color", ink)
+	var normal = Color(0.09, 0.37, 0.29, 1.0) if primary else Color(0.92, 0.94, 0.89, 1.0)
+	var hover = Color(0.12, 0.43, 0.34, 1.0) if primary else Color(0.86, 0.91, 0.86, 1.0)
+	var pressed = Color(0.07, 0.29, 0.23, 1.0) if primary else Color(0.82, 0.88, 0.82, 1.0)
+	button.add_theme_stylebox_override("normal", _style(normal, 8, Color(0.42, 0.58, 0.48, 0.35), 1, 10))
+	button.add_theme_stylebox_override("hover", _style(hover, 8, MINT, 1, 10))
+	button.add_theme_stylebox_override("pressed", _style(pressed, 8, MINT, 1, 10))
+	button.add_theme_stylebox_override("focus", _style(Color(0, 0, 0, 0), 8, MINT, 2, 0))
+	return button
+
+
+func _emit_button(parent: Node, text: String, action: String, primary: bool = false) -> Button:
+	var button = _button(text, primary)
+	parent.add_child(button)
+	button.pressed.connect(func() -> void: command.emit(action))
+	return button
+
+
+func _build_top_bar() -> void:
+	var center = CenterContainer.new()
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	center.offset_left = 18
+	center.offset_right = -18
+	center.offset_top = 16
+	center.offset_bottom = 72
+	var panel = _panel(PANEL, 6, 12)
+	var status_style = panel.get_theme_stylebox("panel").duplicate() as StyleBoxFlat
+	status_style.content_margin_left = 14
+	panel.add_theme_stylebox_override("panel", status_style)
+	panel.mouse_filter = Control.MOUSE_FILTER_PASS
+	center.add_child(panel)
+	var row = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	panel.add_child(row)
+
+	_actor_label = _label("Лео · слушает", 15, PAPER)
+	_actor_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(_actor_label)
+	row.add_child(_separator())
+	_status_dot = StatusDot.new()
+	_status_dot.custom_minimum_size = Vector2(10, 10)
+	_status_dot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_status_dot.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	row.add_child(_status_dot)
+	_connection_label = _label("Realtime не подтверждён", 14, PAPER)
+	_connection_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(_connection_label)
+	_slide_separator = _separator()
+	_slide_separator.visible = false
+	row.add_child(_slide_separator)
+	_slide_label = _label("", 14, MUTED)
+	_slide_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_slide_label.visible = false
+	row.add_child(_slide_label)
+	_mic_button = _button("     Говорить · Пробел", true)
+	_mic_button.custom_minimum_size = Vector2(190, 38)
+	_mic_button.alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_mic_button.focus_mode = Control.FOCUS_NONE
+	_mic_button.tooltip_text = "Удерживай Пробел или освободи курсор клавишей C и удерживай кнопку."
+	row.add_child(_mic_button)
+	var icon = MicrophoneGlyph.new()
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_mic_button.add_child(icon)
+	icon.anchor_top = 0.5
+	icon.anchor_bottom = 0.5
+	icon.offset_left = 10
+	icon.offset_right = 28
+	icon.offset_top = -10
+	icon.offset_bottom = 10
+	_mic_button.button_down.connect(_mic_press)
+	_mic_button.button_up.connect(_mic_release)
+
+
+func _separator() -> Control:
+	var separator = ColorRect.new()
+	separator.color = Color(0.68, 0.74, 0.67, 0.65)
+	separator.custom_minimum_size = Vector2(1, 24)
+	separator.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	separator.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	return separator
+
+
+func _mic_press() -> void:
+	if not _mic_held:
+		_mic_held = true
+		command.emit("mic_start")
+
+
+func _mic_release() -> void:
+	if _mic_held:
+		_mic_held = false
+		command.emit("mic_stop")
+
+
+func _build_crosshair() -> void:
+	_crosshair = Control.new()
+	_crosshair.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(_crosshair)
+	_crosshair.anchor_left = 0.5
+	_crosshair.anchor_right = 0.5
+	_crosshair.anchor_top = 0.5
+	_crosshair.anchor_bottom = 0.5
+	var horizontal = ColorRect.new()
+	horizontal.color = Color(0.96, 0.98, 0.91, 0.88)
+	horizontal.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	horizontal.position = Vector2(-7, -1)
+	horizontal.size = Vector2(14, 2)
+	_crosshair.add_child(horizontal)
+	var vertical = ColorRect.new()
+	vertical.color = horizontal.color
+	vertical.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	vertical.position = Vector2(-1, -7)
+	vertical.size = Vector2(2, 14)
+	_crosshair.add_child(vertical)
+
+
+func _key_hint(key: String, description: String) -> HBoxContainer:
+	var pair = HBoxContainer.new()
+	pair.add_theme_constant_override("separation", 6)
+	pair.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var key_panel = _panel(Color(0.85, 0.91, 0.84, 0.99), 4, 6)
+	key_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	pair.add_child(key_panel)
+	var key_label = _label(key, 12, PAPER)
+	key_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	key_panel.add_child(key_label)
+	var detail = _label(description, 13, PAPER)
+	detail.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	pair.add_child(detail)
+	return pair
+
+
+func _build_bottom_bar() -> void:
+	var bottom = VBoxContainer.new()
+	_root.add_child(bottom)
+	bottom.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	bottom.offset_left = 22
+	bottom.offset_right = -22
+	bottom.offset_top = -128
+	bottom.offset_bottom = -18
+	bottom.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bottom.alignment = BoxContainer.ALIGNMENT_END
+	bottom.add_theme_constant_override("separation", 8)
+
+	var prompt_center = CenterContainer.new()
+	_prompt_center = prompt_center
+	prompt_center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bottom.add_child(prompt_center)
+	var prompt_panel = _panel(PANEL, 8, 9)
+	prompt_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prompt_center.add_child(prompt_panel)
+	_prompt_label = _label("Подойди к предмету и нажми E", 15, PAPER)
+	_prompt_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	prompt_panel.add_child(_prompt_label)
+
+	var hints_center = CenterContainer.new()
+	_hints_center = hints_center
+	hints_center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	bottom.add_child(hints_center)
+	var hint_panel = _panel(PANEL, 7, 9)
+	hint_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hints_center.add_child(hint_panel)
+	var hints = HBoxContainer.new()
+	hints.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hints.add_theme_constant_override("separation", 16)
+	hint_panel.add_child(hints)
+	hints.add_child(_key_hint("WASD", "ходить"))
+	hints.add_child(_key_hint("E", "взаимодействовать"))
+	hints.add_child(_key_hint("Enter", "написать"))
+	hints.add_child(_key_hint("Пробел", "удерживай и говори"))
+	hints.add_child(_key_hint("C", "курсор"))
+	hints.add_child(_key_hint("H", "подсказка"))
+	hints.add_child(_key_hint("Esc", "меню"))
+
+
+func _build_toast() -> void:
+	var center = CenterContainer.new()
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(center)
+	center.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	center.offset_left = 250
+	center.offset_right = -250
+	center.offset_top = 95
+	center.offset_bottom = 150
+	_toast_panel = _panel(PANEL_LIGHT, 10, 9)
+	_toast_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_toast_panel.visible = false
+	center.add_child(_toast_panel)
+	_toast_label = _label("", 15, PAPER)
+	_toast_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_toast_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_toast_panel.add_child(_toast_label)
+
+
+func _build_speech() -> void:
+	var center = CenterContainer.new()
+	center.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_root.add_child(center)
+	center.anchor_left = 0.20
+	center.anchor_right = 0.80
+	center.anchor_top = 1.0
+	center.anchor_bottom = 1.0
+	center.offset_top = -165
+	center.offset_bottom = -100
+	_speech_panel = _panel(PANEL, 10, 10)
+	_speech_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_speech_panel.visible = false
+	center.add_child(_speech_panel)
+	var box = VBoxContainer.new()
+	box.add_theme_constant_override("separation", 3)
+	_speech_panel.add_child(box)
+	_speech_name = _label("", 11, MINT)
+	box.add_child(_speech_name)
+	_speech_label = _label("", 18, PAPER)
+	_speech_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_speech_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(_speech_label)
+
+
+func _build_text_entry() -> void:
+	_text_panel = _panel(PANEL, 12, 12)
+	_root.add_child(_text_panel)
+	_text_panel.anchor_left = 0.22
+	_text_panel.anchor_right = 0.78
+	_text_panel.anchor_top = 1.0
+	_text_panel.anchor_bottom = 1.0
+	_text_panel.offset_top = -238
+	_text_panel.offset_bottom = -132
+	_text_panel.visible = false
+	var box = VBoxContainer.new()
+	box.add_theme_constant_override("separation", 5)
+	_text_panel.add_child(box)
+	box.add_child(_label("ТВОЯ РЕПЛИКА  ·  ENTER ОТПРАВИТЬ  ·  ESC ЗАКРЫТЬ", 11, MINT))
+	_text_input = LineEdit.new()
+	_text_input.placeholder_text = "Напиши фразу на английском"
+	_text_input.custom_minimum_size.y = 39
+	_text_input.max_length = 1500
+	_text_input.add_theme_font_size_override("font_size", 16)
+	_text_input.add_theme_color_override("font_color", PAPER)
+	_text_input.add_theme_color_override("font_placeholder_color", MUTED)
+	_text_input.add_theme_color_override("caret_color", MINT)
+	_text_input.add_theme_stylebox_override("normal", _style(Color(1.0, 1.0, 0.985, 1), 7, Color(0.58, 0.69, 0.60, 1), 1, 8))
+	_text_input.add_theme_stylebox_override("focus", _style(Color(1.0, 1.0, 0.985, 1), 7, MINT, 2, 8))
+	box.add_child(_text_input)
+	_text_input.text_submitted.connect(_on_text_submitted)
+
+
+func _page(title: String, description: String) -> VBoxContainer:
+	var box = VBoxContainer.new()
+	box.name = title
+	box.add_theme_constant_override("separation", 8)
+	var brand = _label("TEACH ALOUD  /  ENGLISH CLASSROOM SIMULATOR", 11, MINT)
+	box.add_child(brand)
+	var heading = _label(title, 25, PAPER)
+	box.add_child(heading)
+	if not description.is_empty():
+		var intro = _label(description, 14, MUTED)
+		intro.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		box.add_child(intro)
+	return box
+
+
+func _back_button(parent: Node) -> void:
+	var back = _button("←  Назад")
+	parent.add_child(back)
+	back.pressed.connect(func() -> void: _show_page("pause"))
+
+
+func _build_menu() -> void:
+	_menu_overlay = Control.new()
+	_root.add_child(_menu_overlay)
+	_fill(_menu_overlay)
+	_menu_overlay.visible = false
+	_menu_overlay.mouse_filter = Control.MOUSE_FILTER_STOP
+	var dim = ColorRect.new()
+	dim.color = Color(0.05, 0.09, 0.075, 0.48)
+	dim.mouse_filter = Control.MOUSE_FILTER_STOP
+	_menu_overlay.add_child(dim)
+	_fill(dim)
+	var center = CenterContainer.new()
+	_menu_overlay.add_child(center)
+	_fill(center)
+	var frame = _panel(Color(0.985, 0.978, 0.946, 1.0), 18, 14)
+	frame.custom_minimum_size = Vector2(550, 0)
+	center.add_child(frame)
+	var stack = Control.new()
+	stack.custom_minimum_size = Vector2(512, 520)
+	frame.add_child(stack)
+
+	var pause = _page("Пауза", "Вернись к уроку или настрой занятие.")
+	_pages["pause"] = pause
+	stack.add_child(pause)
+	_fill(pause)
+	_emit_button(pause, "Продолжить урок", "resume", true)
+	var settings = _button("Настройки звука и ИИ")
+	pause.add_child(settings)
+	settings.pressed.connect(func() -> void: _show_page("settings"))
+	var controls = _button("Управление и подсказки")
+	pause.add_child(controls)
+	controls.pressed.connect(func() -> void: _show_page("controls"))
+	var lesson_actions = HBoxContainer.new()
+	lesson_actions.add_theme_constant_override("separation", 8)
+	pause.add_child(lesson_actions)
+	_emit_button(lesson_actions, "История занятия", "history")
+	_emit_button(lesson_actions, "Загрузить слайды…", "import")
+	var resets = HBoxContainer.new()
+	resets.add_theme_constant_override("separation", 8)
+	pause.add_child(resets)
+	_emit_button(resets, "Пример слайдов", "reset_slides")
+	_emit_button(resets, "Начать кабинет заново", "reset_room")
+	var spacer = Control.new()
+	spacer.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	pause.add_child(spacer)
+	_emit_button(pause, "Выйти из игры", "quit")
+
+	_build_settings_page(stack)
+	_build_controls_page(stack)
+	_build_history_page(stack)
+	_show_page("pause")
+
+
+func _toggle_texture(active: bool) -> ImageTexture:
+	var image = Image.create(36, 20, false, Image.FORMAT_RGBA8)
+	image.fill(Color(0, 0, 0, 0))
+	var track = Color(0.10, 0.41, 0.31, 1.0) if active else Color(0.70, 0.75, 0.69, 1.0)
+	var knob_x = 26.0 if active else 9.0
+	for y in range(20):
+		for x in range(36):
+			var center_x = clampf(float(x), 9.0, 26.0)
+			var dx = float(x) - center_x
+			var dy = float(y) - 9.5
+			if dx * dx + dy * dy <= 9.0 * 9.0:
+				image.set_pixel(x, y, track)
+			var kx = float(x) - knob_x
+			if kx * kx + dy * dy <= 6.5 * 6.5:
+				image.set_pixel(x, y, LIGHT_TEXT)
+	return ImageTexture.create_from_image(image)
+
+
+func _decorate_toggle(toggle: CheckButton) -> void:
+	var checked = _toggle_texture(true)
+	var unchecked = _toggle_texture(false)
+	for icon_name in ["checked", "checked_disabled", "checked_mirrored", "checked_disabled_mirrored"]:
+		toggle.add_theme_icon_override(icon_name, checked)
+	for icon_name in ["unchecked", "unchecked_disabled", "unchecked_mirrored", "unchecked_disabled_mirrored"]:
+		toggle.add_theme_icon_override(icon_name, unchecked)
+	for color_name in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
+		toggle.add_theme_color_override(color_name, PAPER)
+	toggle.add_theme_color_override("font_disabled_color", MUTED)
+
+
+func _slider_grabber() -> ImageTexture:
+	var image = Image.create(15, 15, false, Image.FORMAT_RGBA8)
+	image.fill(Color(0, 0, 0, 0))
+	for y in range(15):
+		for x in range(15):
+			var d = Vector2(float(x) - 7.0, float(y) - 7.0)
+			if d.length_squared() <= 6.0 * 6.0:
+				image.set_pixel(x, y, MINT)
+	return ImageTexture.create_from_image(image)
+
+
+func _decorate_slider(slider: HSlider) -> void:
+	var grabber = _slider_grabber()
+	slider.add_theme_icon_override("grabber", grabber)
+	slider.add_theme_icon_override("grabber_highlight", grabber)
+	slider.add_theme_icon_override("grabber_disabled", grabber)
+
+
+func _build_settings_page(stack: Control) -> void:
+	var page = _page("Настройки", "Звук, связь и управление.")
+	_pages["settings"] = page
+	stack.add_child(page)
+	_fill(page)
+
+	_ai_toggle = CheckButton.new()
+	_ai_toggle.text = "Использовать ИИ"
+	_voice_toggle = CheckButton.new()
+	_voice_toggle.text = "Синтетический голос учеников"
+	_subtitles_toggle = CheckButton.new()
+	_subtitles_toggle.text = "Показывать субтитры после ответа"
+	for toggle in [_ai_toggle, _voice_toggle, _subtitles_toggle]:
+		toggle.add_theme_font_size_override("font_size", 15)
+		_decorate_toggle(toggle)
+		toggle.custom_minimum_size.y = 30
+		page.add_child(toggle)
+	_ai_toggle.toggled.connect(func(value: bool) -> void: _change_option("ai", value))
+	_voice_toggle.toggled.connect(func(value: bool) -> void: _change_option("voice", value))
+	_subtitles_toggle.toggled.connect(func(value: bool) -> void: _change_option("subtitles", value))
+
+	_privacy_label = _label("Голос синтетический. Если ИИ включён, текст и речь передаются в OpenAI, слайд — по твоему запросу.", 13, MUTED)
+	_privacy_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	page.add_child(_privacy_label)
+
+	_input_select = _device_row(page, "Микрофон", "input_device")
+	_output_select = _device_row(page, "Вывод звука", "output_device")
+	set_audio_devices([], [], "Default", "Default")
+
+	var speed_header = HBoxContainer.new()
+	page.add_child(speed_header)
+	speed_header.add_child(_label("Темп речи", 14, PAPER))
+	var speed_spacer = Control.new()
+	speed_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	speed_header.add_child(speed_spacer)
+	_speed_value = _label("0,8×", 14, MINT)
+	speed_header.add_child(_speed_value)
+	_speed_slider = HSlider.new()
+	_speed_slider.min_value = 0.5
+	_speed_slider.max_value = 1.0
+	_speed_slider.step = 0.05
+	_speed_slider.custom_minimum_size.y = 20
+	_decorate_slider(_speed_slider)
+	page.add_child(_speed_slider)
+	_speed_slider.value_changed.connect(func(value: float) -> void: _change_option("speed", value))
+
+	var sensitivity_header = HBoxContainer.new()
+	page.add_child(sensitivity_header)
+	sensitivity_header.add_child(_label("Чувствительность мыши", 14, PAPER))
+	var sensitivity_spacer = Control.new()
+	sensitivity_spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	sensitivity_header.add_child(sensitivity_spacer)
+	_sensitivity_value = _label("100%", 14, MINT)
+	sensitivity_header.add_child(_sensitivity_value)
+	_sensitivity_slider = HSlider.new()
+	_sensitivity_slider.min_value = 0.0005
+	_sensitivity_slider.max_value = 0.006
+	_sensitivity_slider.step = 0.0001
+	_sensitivity_slider.custom_minimum_size.y = 20
+	_decorate_slider(_sensitivity_slider)
+	page.add_child(_sensitivity_slider)
+	_sensitivity_slider.value_changed.connect(func(value: float) -> void: _change_option("sensitivity", value))
+	_back_button(page)
+	set_options(_options)
+
+
+func _device_row(page: VBoxContainer, title: String, key: String) -> OptionButton:
+	var row = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	page.add_child(row)
+	var title_label = _label(title, 14, PAPER)
+	title_label.custom_minimum_size.x = 110
+	title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	row.add_child(title_label)
+	var select = OptionButton.new()
+	select.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	select.custom_minimum_size.y = 34
+	select.add_theme_font_size_override("font_size", 14)
+	select.add_theme_color_override("font_color", PAPER)
+	select.add_theme_color_override("font_hover_color", PAPER)
+	select.add_theme_stylebox_override("normal", _style(Color(0.92, 0.94, 0.89, 1.0), 7, Color(0.58, 0.69, 0.60, 1.0), 1, 8))
+	select.add_theme_stylebox_override("hover", _style(Color(0.86, 0.91, 0.86, 1.0), 7, MINT, 1, 8))
+	select.add_theme_stylebox_override("focus", _style(Color(0, 0, 0, 0), 7, MINT, 2, 0))
+	row.add_child(select)
+	var popup = select.get_popup()
+	popup.add_theme_color_override("font_color", PAPER)
+	popup.add_theme_color_override("font_hover_color", PAPER)
+	popup.add_theme_color_override("font_disabled_color", MUTED)
+	popup.add_theme_font_size_override("font_size", 14)
+	popup.add_theme_stylebox_override("panel", _style(PANEL_LIGHT, 8, Color(0.58, 0.69, 0.60, 1.0), 1, 6))
+	popup.add_theme_stylebox_override("hover", _style(Color(0.86, 0.91, 0.86, 1.0), 6, Color(0, 0, 0, 0), 0, 4))
+	select.item_selected.connect(func(index: int) -> void:
+		if not _syncing:
+			_change_option(key, str(select.get_item_metadata(index)))
+	)
+	return select
+
+
+func _build_controls_page(stack: Control) -> void:
+	var page = _page("Управление", "Полный список действий во время урока.")
+	_pages["controls"] = page
+	stack.add_child(page)
+	_fill(page)
+	var columns = HBoxContainer.new()
+	columns.add_theme_constant_override("separation", 24)
+	page.add_child(columns)
+	var left = VBoxContainer.new()
+	var right = VBoxContainer.new()
+	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	left.add_theme_constant_override("separation", 8)
+	right.add_theme_constant_override("separation", 8)
+	columns.add_child(left)
+	columns.add_child(right)
+	for item in [
+		["WASD", "ходить"],
+		["Мышь", "осмотреться"],
+		["C", "освободить / захватить курсор"],
+		["Shift", "идти быстрее"],
+		["E", "взять / положить / использовать"],
+		["ЛКМ", "указать"],
+		["ПКМ", "показать предмет"],
+		["R + мышь", "повернуть предмет"],
+		["T", "повернуть слой кубика"],
+		["F", "сесть / встать"]
+	]:
+		left.add_child(_key_hint(item[0], item[1]))
+	for item in [
+		["P", "включить показ"],
+		["← →", "переключить слайды"],
+		["I", "импортировать слайды"],
+		["Q", "дать слово ученику"],
+		["Tab", "выбрать ученика"],
+		["Enter", "написать реплику"],
+		["Пробел", "удерживать, пока говоришь"],
+		["H / J", "подсказка / повтор"],
+		["Esc", "пауза и настройки"]
+	]:
+		right.add_child(_key_hint(item[0], item[1]))
+	var spacer = Control.new()
+	spacer.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	page.add_child(spacer)
+	_back_button(page)
+
+
+func _build_history_page(stack: Control) -> void:
+	var page = _page("История разговора", "Здесь появляются уже произнесённые и написанные реплики.")
+	_pages["history"] = page
+	stack.add_child(page)
+	_fill(page)
+	_build_history_recap(page)
+	_history_body = RichTextLabel.new()
+	_history_body.bbcode_enabled = false
+	_history_body.selection_enabled = true
+	_history_body.fit_content = false
+	_history_body.scroll_active = true
+	_history_body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_history_body.custom_minimum_size = Vector2(0, 142)
+	_history_body.add_theme_font_size_override("normal_font_size", 15)
+	_history_body.add_theme_color_override("default_color", PAPER)
+	page.add_child(_history_body)
+	_back_button(page)
+
+
+func _build_history_recap(page: VBoxContainer) -> void:
+	_history_summary = _label("", 14, MINT)
+	_history_summary.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	page.add_child(_history_summary)
+	var actions = HBoxContainer.new()
+	actions.add_theme_constant_override("separation", 8)
+	page.add_child(actions)
+	var pick = _button("Открыть словарь D24…")
+	actions.add_child(pick)
+	_history_words_action = _button("Разобрать слова")
+	_history_words_action.disabled = true
+	_history_words_action.pressed.connect(_show_history_words)
+	actions.add_child(_history_words_action)
+	_history_dictionary_status = _label("", 13, MUTED)
+	_history_dictionary_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_history_dictionary_status.hide()
+	page.add_child(_history_dictionary_status)
+	_history_words_result = RichTextLabel.new()
+	_history_words_result.custom_minimum_size.y = 96
+	_history_words_result.selection_enabled = true
+	_history_words_result.add_theme_font_size_override("normal_font_size", 14)
+	_history_words_result.add_theme_color_override("default_color", PAPER)
+	_history_words_result.hide()
+	page.add_child(_history_words_result)
+	_history_picker = FileDialog.new()
+	_history_picker.title = "Открыть словарь D24"
+	_history_picker.ok_button_text = "Открыть"
+	_history_picker.use_native_dialog = true
+	_history_picker.access = FileDialog.ACCESS_FILESYSTEM
+	_history_picker.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_history_picker.filters = PackedStringArray(["*.csv ; Словарь D24"])
+	_history_picker.file_selected.connect(_history_load_dictionary)
+	add_child(_history_picker)
+	pick.pressed.connect(func() -> void: _history_picker.popup_centered_ratio(0.75))
+
+
+func _history_load_dictionary(path: String) -> void:
+	_history_dictionary_status.show()
+	_history_words_result.hide()
+	if _history_recap.load_d24(path):
+		_history_dictionary_status.text = "Записей в словаре D24 — %d" % _history_recap.dictionary_size()
+	else:
+		_history_dictionary_status.text = "Не удалось открыть словарь. Выбери CSV, выгруженный из D24."
+	_history_words_action.disabled = _history_recap.dictionary_size() == 0
+
+
+func _show_history_words() -> void:
+	var lines = PackedStringArray()
+	for word in _history_recap.words_used(_lesson_rows):
+		var entry: String = word["english"]
+		if not word["russian"].is_empty():
+			entry += " — " + word["russian"]
+		lines.append("%s\nСамостоятельно %d   ·   С подсказкой %d" % [
+			entry, word["independent"], word["with_hint"],
+		])
+	_history_words_result.text = "\n\n".join(lines) if not lines.is_empty() else "На этом занятии совпадений со словарём пока нет."
+	_history_words_result.show()
+
+
+func _show_page(name: String) -> void:
+	if name == "controls":
+		_restore_hints_after_help = true
+	if not _pages.has(name):
+		return
+	_current_page = name
+	for key in _pages:
+		var page: Control = _pages[key]
+		page.visible = key == name
+	if name == "settings":
+		command.emit("audio_devices")
+
+
+func _device_name(name: String) -> String:
+	if name == "Default" or name.is_empty():
+		return "Системное по умолчанию"
+	return name if name.length() <= 38 else name.substr(0, 37) + "…"
+
+
+func _fill_device_select(select: OptionButton, devices: Variant, selected: String) -> void:
+	select.clear()
+	var names: Array[String] = ["Default"]
+	if devices is Array or devices is PackedStringArray:
+		for value in devices:
+			var name = str(value)
+			if not name.is_empty() and not names.has(name):
+				names.append(name)
+	var chosen = selected if not selected.is_empty() else "Default"
+	for name in names:
+		select.add_item(_device_name(name))
+		select.set_item_metadata(select.item_count - 1, name)
+	if not names.has(chosen):
+		select.add_item(_device_name(chosen) + " (недоступно)")
+		select.set_item_metadata(select.item_count - 1, chosen)
+		names.append(chosen)
+	select.select(names.find(chosen))
+
+
+func set_audio_devices(inputs: Variant, outputs: Variant, selected_input: String = "", selected_output: String = "") -> void:
+	if not is_instance_valid(_input_select) or not is_instance_valid(_output_select):
+		return
+	_syncing = true
+	var input_name = selected_input if not selected_input.is_empty() else str(_options.get("input_device", "Default"))
+	var output_name = selected_output if not selected_output.is_empty() else str(_options.get("output_device", "Default"))
+	_fill_device_select(_input_select, inputs, input_name)
+	_fill_device_select(_output_select, outputs, output_name)
+	_options["input_device"] = input_name
+	_options["output_device"] = output_name
+	_syncing = false
+
+
+func _refresh_privacy() -> void:
+	pass
+
+
+func _change_option(key: String, value: Variant) -> void:
+	if _syncing:
+		return
+	_options[key] = value
+	_refresh_option_labels()
+	_refresh_privacy()
+	_refresh_status()
+	option.emit(key, value)
+
+
+func _refresh_option_labels() -> void:
+	if is_instance_valid(_speed_value):
+		_speed_value.text = ("%.2f×" % float(_options.get("speed", 0.8))).replace(".", ",")
+	if is_instance_valid(_sensitivity_value):
+		_sensitivity_value.text = "%d%%" % int(round(float(_options.get("sensitivity", 0.002)) / 0.002 * 100.0))
+
+
+func _actor_name(actor: String) -> String:
+	match actor.to_lower():
+		"leo", "лео":
+			return "Лео"
+		"mia", "мия":
+			return "Мия"
+		"teacher", "user", "ты":
+			return "Ты"
+		_:
+			return actor if not actor.is_empty() else "Лео"
+
+
+func _item_name(item: String) -> String:
+	var names = {
+		"blue_box": "синяя коробка",
+		"red_box": "красная коробка",
+		"cube": "кубик",
+		"wheel": "колесо",
+		"motor": "мотор",
+		"board_chip": "плата"
+	}
+	return str(names.get(item, item))
+
+
+func _refresh_status() -> void:
+	if not is_instance_valid(_actor_label):
+		return
+	var student = _actor_name(_actor)
+	if _busy:
+		_actor_label.text = "%s · отвечает" % student
+	else:
+		_actor_label.text = "%s · слушает" % student
+	var ai = bool(_options.get("ai", false))
+	var can_try = ai
+	if not ai:
+		_connection_label.text = "ИИ выключен"
+		_status_dot.tint = Color(0.51, 0.57, 0.51, 1.0)
+		can_try = false
+	elif _voice_state == "disabled":
+		_connection_label.text = "Озвучка выключена"
+		_status_dot.tint = Color(0.51, 0.57, 0.51, 1.0)
+	elif _voice_state == "ready" and _connected:
+		_connection_label.text = "Голос готов"
+		_status_dot.tint = Color(0.10, 0.47, 0.34, 1.0)
+	elif _voice_state == "no_connection":
+		_connection_label.text = "Нет связи"
+		_status_dot.tint = Color(0.66, 0.23, 0.16, 1.0)
+		can_try = false
+	else:
+		_connection_label.text = "Голос недоступен"
+		_status_dot.tint = AMBER
+		can_try = false
+	_status_dot.queue_redraw()
+	if _recording:
+		_mic_button.text = "     Запись · отпусти"
+	elif not can_try:
+		_mic_button.text = "     Говорить · Пробел"
+	else:
+		_mic_button.text = "     Говорить · Пробел"
+	var mic_color = Color(0.66, 0.23, 0.16, 1.0) if _recording else (Color(0.09, 0.37, 0.29, 1.0) if can_try else Color(0.38, 0.44, 0.39, 1.0))
+	var mic_hover = Color(0.73, 0.28, 0.19, 1.0) if _recording else (Color(0.12, 0.43, 0.34, 1.0) if can_try else Color(0.44, 0.50, 0.45, 1.0))
+	_mic_button.add_theme_stylebox_override("normal", _style(mic_color, 8, mic_color, 1, 10))
+	_mic_button.add_theme_stylebox_override("hover", _style(mic_hover, 8, mic_hover, 1, 10))
+	_mic_button.add_theme_stylebox_override("pressed", _style(mic_color, 8, mic_color, 1, 10))
+
+
+func _input(event: InputEvent) -> void:
+	if not (event is InputEventKey):
+		return
+	var key: InputEventKey = event
+	if not key.pressed or key.echo:
+		return
+	if _editing and (key.keycode == KEY_ENTER or key.keycode == KEY_KP_ENTER):
+		_on_text_submitted(_text_input.text)
+		get_viewport().set_input_as_handled()
+	elif key.keycode == KEY_ESCAPE and _editing:
+		close_text()
+		get_viewport().set_input_as_handled()
+	elif key.keycode == KEY_ESCAPE and _menu_open and _current_page != "pause":
+		_show_page("pause")
+		get_viewport().set_input_as_handled()
+
+
+func set_menu(open: bool) -> void:
+	_menu_open = open
+	if open and _mic_held:
+		_mic_release()
+	_menu_overlay.visible = open
+	_crosshair.visible = not open
+	if open:
+		if _editing:
+			close_text()
+		_show_page("pause")
+	elif _restore_hints_after_help:
+		_restore_hints_after_help = false
+		_start_hints_period(true)
+
+
+func is_menu() -> bool:
+	return _menu_open
+
+
+func begin_text() -> void:
+	if _editing:
+		_text_input.grab_focus()
+		return
+	_editing = true
+	_crosshair.visible = false
+	_text_panel.visible = true
+	_speech_panel.visible = false
+	_text_input.clear()
+	_text_input.grab_focus()
+
+
+func close_text() -> void:
+	if not _editing:
+		return
+	_editing = false
+	_crosshair.visible = not _menu_open
+	_text_input.release_focus()
+	_text_panel.visible = false
+	option.emit("editing", false)
+
+
+func is_editing() -> bool:
+	return _editing
+
+
+func _on_text_submitted(text: String) -> void:
+	if not _editing:
+		return
+	var clean = text.strip_edges()
+	close_text()
+	if not clean.is_empty():
+		submitted.emit(clean)
+
+
+func _start_hints_period(force: bool = false) -> void:
+	_hints_generation += 1
+	_shortcut_window_active = true
+	_force_shortcuts = force
+	_update_bottom_hint()
+	_hide_hints_after(_hints_generation)
+
+
+func _hide_hints_after(generation: int) -> void:
+	await get_tree().create_timer(12.0, true).timeout
+	if is_inside_tree() and generation == _hints_generation:
+		_shortcut_window_active = false
+		_force_shortcuts = false
+		_update_bottom_hint()
+
+
+func _update_bottom_hint() -> void:
+	if not is_instance_valid(_prompt_center) or not is_instance_valid(_hints_center):
+		return
+	var show_shortcuts = _shortcut_window_active and (_force_shortcuts or not _has_context)
+	_hints_center.visible = show_shortcuts
+	_prompt_center.visible = not show_shortcuts
+
+
+func set_prompt(text: String) -> void:
+	var message = text.strip_edges()
+	_prompt_label.text = message if not message.is_empty() else "Осмотрись и начни занятие"
+	_has_context = not message.is_empty() and message != "Enter Написать  ·  Пробел говорить  ·  Esc меню"
+	_update_bottom_hint()
+
+
+func _fit_label_width(label: Label, text: String, min_width: float, max_width: float) -> void:
+	var font: Font = label.get_theme_font("font")
+	if font == null:
+		label.custom_minimum_size.x = min_width
+		return
+	var font_size: int = label.get_theme_font_size("font_size")
+	var width: float = font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x
+	label.custom_minimum_size.x = clampf(ceil(width) + 4.0, min_width, max_width)
+
+
+func notify(text: String, seconds: float = 3.0) -> void:
+	_toast_generation += 1
+	var generation = _toast_generation
+	_toast_label.text = text
+	_fit_label_width(_toast_label, text, 120.0, 620.0)
+	_toast_panel.visible = not text.is_empty()
+	if not text.is_empty() and seconds > 0.0:
+		_hide_toast_after(generation, seconds)
+
+
+func _hide_toast_after(generation: int, seconds: float) -> void:
+	await get_tree().create_timer(seconds, true).timeout
+	if is_inside_tree() and generation == _toast_generation:
+		_toast_panel.visible = false
+
+
+func set_status(actor: String, connected: bool, busy: bool, recording: bool, held: String, voice_state: String = "unavailable") -> void:
+	_actor = actor
+	_connected = connected
+	_busy = busy
+	_recording = recording
+	_held = held
+	_voice_state = voice_state
+	_refresh_status()
+
+
+func say(actor: String, text: String, seconds: float = 5.0) -> void:
+	_speech_generation += 1
+	var generation = _speech_generation
+	_speech_name.text = _actor_name(actor).to_upper()
+	_speech_label.text = text
+	_fit_label_width(_speech_label, text, 100.0, 620.0)
+	_speech_panel.visible = not text.is_empty() and not _editing
+	if not text.is_empty() and seconds > 0.0:
+		_hide_speech_after(generation, seconds)
+
+
+func _hide_speech_after(generation: int, seconds: float) -> void:
+	await get_tree().create_timer(seconds, true).timeout
+	if is_inside_tree() and generation == _speech_generation:
+		_speech_panel.visible = false
+
+
+func set_slide(active: bool, index: int, total: int, _title: String) -> void:
+	_slide_label.visible = active
+	_slide_separator.visible = active
+	if active:
+		_slide_label.text = "Слайд %d / %d" % [index, total]
+
+
+func set_options(data: Dictionary) -> void:
+	for key in ["ai", "voice", "subtitles", "speed", "sensitivity", "input_device", "output_device"]:
+		if data.has(key):
+			_options[key] = data[key]
+	if not is_instance_valid(_ai_toggle):
+		return
+	_syncing = true
+	_ai_toggle.set_pressed_no_signal(bool(_options.get("ai", false)))
+	_voice_toggle.set_pressed_no_signal(bool(_options.get("voice", false)))
+	_subtitles_toggle.set_pressed_no_signal(bool(_options.get("subtitles", false)))
+	_speed_slider.set_value_no_signal(float(_options.get("speed", 0.8)))
+	_sensitivity_slider.set_value_no_signal(float(_options.get("sensitivity", 0.002)))
+	_syncing = false
+	_refresh_option_labels()
+	_refresh_status()
+
+
+func show_history(rows: Array, lesson_rows: Variant = null) -> void:
+	_lesson_rows = lesson_rows if lesson_rows is Array else rows
+	var attempts: Dictionary = _history_recap.count_attempts(_lesson_rows)
+	_history_summary.text = "Это занятие\nСамостоятельно %d   ·   С подсказкой %d   ·   Не распознано %d (без оценки)" % [
+		attempts["independent"], attempts["with_hint"], attempts["unrecognized"],
+	]
+	_history_words_result.hide()
+	var lines = PackedStringArray()
+	var start = maxi(0, rows.size() - 80)
+	for i in range(start, rows.size()):
+		var row = rows[i]
+		if not (row is Dictionary):
+			continue
+		var text = str(row.get("text", "")).strip_edges()
+		if text.is_empty():
+			continue
+		var role = str(row.get("role", ""))
+		var actor = str(row.get("actor", ""))
+		var mode = str(row.get("mode", ""))
+		var name = "Занятие"
+		if role == "hint":
+			name = "Подсказка"
+		elif role == "recognition" or mode == "recognition":
+			name = "Распознавание"
+		elif role == "teacher" or role == "user":
+			name = "Ты"
+			if mode == "with_hint":
+				name = "Ты · с подсказкой"
+			elif mode == "independent":
+				name = "Ты · самостоятельно"
+		elif role == "student" or role == "assistant":
+			name = _actor_name(actor)
+		lines.append("%s\n%s" % [name, text])
+	_history_body.text = "\n\n".join(lines) if not lines.is_empty() else "История пока пуста."
+	_show_page("history")

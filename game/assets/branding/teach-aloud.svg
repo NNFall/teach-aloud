@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Teach Aloud</title>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="#143F42"/>
+  <path d="M32 13v7" fill="none" stroke="#FFF4DB" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="32" cy="10" r="3.6" fill="#FFB747"/>
+  <g fill="#FFF4DB">
+    <rect x="9" y="26" width="7" height="12" rx="3.5"/>
+    <rect x="48" y="26" width="7" height="12" rx="3.5"/>
+    <path d="M22 18h20a9 9 0 0 1 9 9v11a9 9 0 0 1-9 9H29l-8 6v-6a9 9 0 0 1-8-9V27a9 9 0 0 1 9-9Z"/>
+  </g>
+  <g fill="#143F42">
+    <circle cx="24" cy="30" r="3.2"/>
+    <circle cx="40" cy="30" r="3.2"/>
+  </g>
+  <path d="M26.6 37.5c2.8 3.8 8 3.8 10.8 0" fill="none" stroke="#143F42" stroke-width="3" stroke-linecap="round"/>
+</svg>
