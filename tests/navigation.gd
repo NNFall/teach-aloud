@@ -2,11 +2,18 @@ extends SceneTree
 
 const WORLD = preload("res://scripts/world.gd")
 const STUDENTS = preload("res://scripts/students.gd")
+const CHEST_FRONT := Vector3(0.0, 0.22, 0.125)
+const MIN_CARRY_CLEARANCE := 0.010
+const PICKUP_SETTLE_TIME := 0.30
+const MIN_WALK_SPEED := 0.35
+const MIN_TURN_SPEED := 0.60
 
 var outcomes: Array[Dictionary] = []
 var manager: Node3D
 var world: Node3D
 var teacher: Node3D
+var _carry_frames := {"pickup": 0, "walk": 0, "turn": 0, "place": 0}
+var _carry_clearance := {"walk": INF, "turn": INF}
 
 
 func _initialize() -> void:
@@ -47,6 +54,8 @@ func _test() -> void:
 	print("right bench placement ", placement)
 	world.release_item("blue_box", placement)
 	if not await _box_on_teacher_desk("moved to right bench"):
+		return
+	if not _verify_carry_clearance():
 		return
 
 	for corner: String in ["corner_1", "corner_2"]:
@@ -126,25 +135,40 @@ func _test() -> void:
 
 func _box_on_teacher_desk(label: String) -> bool:
 	var destination: Vector3 = world.place_position("teacher_desk", "blue_box")
+	var leo: Node3D = manager.actors["leo"]
+	var chest := leo.find_child("Body", true, false) as Node3D
+	if chest == null:
+		_bad("missing Leo torso for the carry clearance check")
+		return false
+	var box: Node3D = world.items["blue_box"]["node"]
+	var half_size: Vector3 = world.items["blue_box"]["size"] * 0.5
+	var step_time := 1.0 / Engine.physics_ticks_per_second
 	manager.execute("leo", [
 		{"verb": "take", "object": "blue_box"},
 		{"verb": "place", "object": "blue_box", "target": "teacher_desk"},
 	])
 	var traveled: float = 0.0
 	var max_step: float = 0.0
-	var at: Vector3 = manager.actors["leo"].global_position
+	var at := leo.global_position
+	var yaw := leo.rotation.y
+	var hold_time := 0.0
 	var carried := false
 	for _frame in 3200:
 		await physics_frame
-		var point: Vector3 = manager.actors["leo"].global_position
+		var point := leo.global_position
 		if _against_furniture(point):
 			_bad("%s crossed furniture at %s" % [label, point])
 			return false
 		var gap := point.distance_to(at)
 		traveled += gap
 		max_step = maxf(max_step, gap)
+		if world.held_by("leo") == "blue_box":
+			carried = true
+			hold_time += step_time
+			var turn_speed := absf(angle_difference(yaw, leo.rotation.y)) / step_time
+			_sample_carry(leo, chest, box, half_size, hold_time, gap / step_time, turn_speed)
 		at = point
-		carried = carried or world.held_by("leo") == "blue_box"
+		yaw = leo.rotation.y
 		if not outcomes.is_empty():
 			break
 	var result := _consume("leo")
@@ -158,6 +182,43 @@ func _box_on_teacher_desk(label: String) -> bool:
 		_bad("%s release position" % label)
 		return false
 	print("%s: walked %.2f m; max frame step %.4f m; blue box on teacher's desk at %s" % [label, traveled, max_step, destination])
+	return true
+
+
+func _sample_carry(leo: Node3D, chest: Node3D, box: Node3D, half_size: Vector3,
+		hold_time: float, speed: float, turn_speed: float) -> void:
+	if hold_time < PICKUP_SETTLE_TIME:
+		_carry_frames["pickup"] += 1
+		return
+	if leo._reach_target > 0.0 or manager._placements.has("leo"):
+		_carry_frames["place"] += 1
+		return
+	if not leo.is_walking():
+		return
+	var phase := "turn" if turn_speed >= MIN_TURN_SPEED else "walk"
+	if phase == "walk" and speed < MIN_WALK_SPEED:
+		return
+	var forward := Vector3(chest.global_basis.z.x, 0.0, chest.global_basis.z.z).normalized()
+	var pose := box.global_transform
+	var center := pose * Vector3(0.0, half_size.y, 0.0)
+	# Project every box axis onto the torso's heading to measure its rearmost edge during a turn.
+	var projected_half_depth := (pose.basis.transposed() * forward).abs().dot(half_size)
+	var gap := forward.dot(center - chest.to_global(CHEST_FRONT)) - projected_half_depth
+	_carry_frames[phase] += 1
+	_carry_clearance[phase] = minf(_carry_clearance[phase], gap)
+
+
+func _verify_carry_clearance() -> bool:
+	print("carrying clearance from hoodie: walk %.3f m (%d frames); turns %.3f m (%d frames); pickup %d, place %d" % [
+		_carry_clearance["walk"], _carry_frames["walk"], _carry_clearance["turn"], _carry_frames["turn"],
+		_carry_frames["pickup"], _carry_frames["place"],
+	])
+	if _carry_frames["walk"] < 30 or _carry_frames["turn"] < 8 or _carry_frames["pickup"] == 0 or _carry_frames["place"] == 0:
+		_bad("carry sampling missed a movement phase")
+		return false
+	if _carry_clearance["walk"] < MIN_CARRY_CLEARANCE or _carry_clearance["turn"] < MIN_CARRY_CLEARANCE:
+		_bad("blue box needs at least %.3f m of clearance ahead of Leo's hoodie while walking and turning" % MIN_CARRY_CLEARANCE)
+		return false
 	return true
 
 

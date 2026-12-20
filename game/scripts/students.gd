@@ -13,6 +13,7 @@ const HAND_REACH: float = 0.93
 const GIVE_REACH: float = 0.96
 const QUEUE_LIMIT: int = 8
 const PLACE_SECONDS: float = 0.41
+const PICKUP_SECONDS: float = 0.23
 
 var actors: Dictionary = {}
 var _world
@@ -29,6 +30,7 @@ var _serial: int = 0
 var _attention: Dictionary = {}
 var _prop_turn: Dictionary = {}
 var _placements: Dictionary = {}
+var _payload_blends: Dictionary = {}
 
 
 func setup(world, player: Node3D) -> void:
@@ -558,6 +560,7 @@ func _spawn(id: String, label: String, desired: Vector2) -> void:
 	pupil.position = Vector3(where.x, _floor + 0.005, where.y)
 	pupil.rotation.y = PI
 	actors[id] = pupil
+	pupil.pose_updated.connect(_on_pupil_pose_updated.bind(id))
 	add_child(pupil)
 	if sit_at_start:
 		var shift: Vector3 = seat - pupil.global_position
@@ -746,36 +749,28 @@ func _vector(values: Array) -> Vector3:
 	return Vector3(float(values[0]), float(values[1]), float(values[2]))
 
 
-func _process(delta: float) -> void:
+func _physics_process(_delta: float) -> void:
+	if _world == null:
+		return
+	for actor: String in actors:
+		actors[actor].has_payload = not _held_item(actor).is_empty()
+
+
+func _on_pupil_pose_updated(delta: float, actor: String) -> void:
+	var held := _held_item(actor)
+	if held.is_empty():
+		_payload_blends.erase(actor)
+		actors[actor].track_payload(Vector3.INF, Vector3.ONE * 0.10)
+	else:
+		_update_payload(actor, held, delta)
+
+
+func _process(_delta: float) -> void:
 	if _world == null:
 		return
 	var shown := _held_item("teacher")
 	for actor: String in actors:
 		var pupil = actors[actor]
-		var held := _held_item(actor)
-		pupil.has_payload = not held.is_empty()
-		if not held.is_empty():
-			var item: Dictionary = _world.items[held]
-			var node := item.get("node") as Node3D
-			if is_instance_valid(node):
-				var size: Vector3 = item.get("size", Vector3.ONE * 0.1)
-				var at: Vector3 = pupil.carry_anchor.global_position - Vector3.UP * size.y * 0.45
-				var weight := 1.0 - exp(-10.0 * delta)
-				var angles := Vector3(0, pupil.rotation.y + float(_prop_turn.get(held, 0.0)), 0)
-				if _placements.has(actor):
-					var move: Dictionary = _placements[actor]
-					move["elapsed"] = float(move["elapsed"]) + delta
-					var t := smoothstep(0.0, PLACE_SECONDS, float(move["elapsed"]))
-					var start: Vector3 = move["from"]
-					var end: Vector3 = move["to"]
-					node.global_position = start.lerp(end, t) + Vector3.UP * sin(t * PI) * 0.12
-					angles = Vector3.ZERO
-				else:
-					node.global_position = node.global_position.lerp(at, weight)
-				node.quaternion = node.quaternion.slerp(Quaternion.from_euler(angles), weight)
-				pupil.track_payload(node.global_position + node.global_basis.y * size.y * 0.48, size, node.global_basis)
-		else:
-			pupil.track_payload(Vector3.INF, Vector3.ONE * 0.10)
 		if is_busy(actor) or Time.get_ticks_msec() < int(_attention.get(actor, 0)):
 			continue
 		if not shown.is_empty():
@@ -795,3 +790,48 @@ func _process(delta: float) -> void:
 			pupil.look_at_point(_teacher_focus())
 		else:
 			pupil.clear_focus()
+
+
+func _update_payload(actor: String, id: String, delta: float) -> void:
+	var pupil = actors[actor]
+	var item: Dictionary = _world.items[id]
+	var model := item.get("node") as Node3D
+	if not is_instance_valid(model):
+		_payload_blends.erase(actor)
+		return
+
+	var size: Vector3 = item["size"]
+	var placing := _placements.has(actor)
+	var blend: Dictionary = _payload_blends.get(actor, {})
+	var fresh := str(blend.get("id", "")) != id
+	var frame: Transform3D = pupil.global_transform
+	if fresh or (not placing and bool(blend.get("placing", false))):
+		blend = {
+			"id": id, "elapsed": 0.0, "from": frame.affine_inverse() * model.global_transform,
+		}
+		_payload_blends[actor] = blend
+	blend["placing"] = placing
+	blend["elapsed"] = minf(float(blend["elapsed"]) + delta, PICKUP_SECONDS)
+	pupil.set_payload_frame(size, float(_prop_turn.get(id, 0.0)), fresh)
+
+	var attached := not placing and float(blend["elapsed"]) >= PICKUP_SECONDS
+	if placing:
+		var move: Dictionary = _placements[actor]
+		move["elapsed"] = float(move["elapsed"]) + delta
+		var t := smoothstep(0.0, PLACE_SECONDS, float(move["elapsed"]))
+		var start: Vector3 = move["from"]
+		var end: Vector3 = move["to"]
+		model.global_position = start.lerp(end, t) + Vector3.UP * sin(t * PI) * 0.12
+		model.quaternion = model.quaternion.slerp(Quaternion.IDENTITY, 1.0 - exp(-10.0 * delta))
+	else:
+		var basis: Basis = pupil.payload_basis()
+		var base: Vector3 = pupil.carry_anchor.global_position - basis.y * size.y * 0.5
+		var target := Transform3D(basis, base)
+		if attached:
+			model.global_transform = target
+		else:
+			# Blend in the pupil frame so translation and turns never trail behind.
+			var source: Transform3D = blend["from"]
+			var t := smoothstep(0.0, PICKUP_SECONDS, float(blend["elapsed"]))
+			model.global_transform = (frame * source).interpolate_with(target, t)
+	pupil.track_payload(model.global_position + model.global_basis.y * size.y * 0.5, size, model.global_basis, attached)

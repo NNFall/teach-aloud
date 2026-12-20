@@ -1,5 +1,7 @@
 extends CharacterBody3D
 
+signal pose_updated(delta: float)
+
 const FACE = preload("res://scripts/pupil_face.gd")
 const LIMB = preload("res://scripts/pupil_ik.gd")
 const FEET = preload("res://scripts/pupil_feet.gd")
@@ -42,6 +44,9 @@ var _reach_basis := Basis.IDENTITY
 var _carried_contact := Vector3.INF
 var _carried_size := Vector3.ONE * 0.10
 var _carried_basis := Basis.IDENTITY
+var _carry_heading: float = 0.0
+var _carry_target_heading: float = 0.0
+var _carry_locked: bool = false
 var _sit: float = 0.0
 var _seated: bool = false
 var _seat_offset := Vector3.ZERO
@@ -159,10 +164,23 @@ func set_reach_contact(point: Vector3, size: Vector3, object_basis: Basis) -> vo
 	_reach_basis = object_basis
 
 
-func track_payload(point: Vector3, size: Vector3, object_basis: Basis = Basis.IDENTITY) -> void:
-	_carried_contact = point
+func set_payload_frame(size: Vector3, heading: float, fresh: bool) -> void:
 	_carried_size = size
-	_carried_basis = object_basis
+	_carry_target_heading = heading
+	if fresh:
+		_carry_heading = heading
+	_update_grip()
+
+
+func payload_basis() -> Basis:
+	return global_basis.orthonormalized() * Basis(Vector3.UP, _carry_heading)
+
+
+func track_payload(point: Vector3, size: Vector3, object_basis: Basis = Basis.IDENTITY, locked: bool = false) -> void:
+	_carried_size = size
+	_carry_locked = locked
+	_carried_contact = to_local(point) if point.is_finite() else Vector3.INF
+	_carried_basis = global_basis.inverse() * object_basis
 
 
 func raise_hand(seconds: float = 3.2) -> void:
@@ -231,6 +249,7 @@ func _physics_process(delta: float) -> void:
 	_time += delta
 	_step_route(delta)
 	_animate(delta)
+	pose_updated.emit(delta)
 
 
 func _step_route(delta: float) -> void:
@@ -341,6 +360,7 @@ func _animate(delta: float) -> void:
 	_joint("ElbowR", Vector3(lerpf(lerpf(-0.11, work_elbow, work), -0.58, _hand), 0, 0))
 	_joint("HandL", Vector3.ZERO)
 	_joint("HandR", Vector3(0, 0, sin(_time * 7.0) * _hand * 0.09))
+	_carry_heading = lerp_angle(_carry_heading, _carry_target_heading, 1.0 - exp(-16.0 * delta))
 	_update_grip()
 	_fit_hands(1.0 if has_payload else smoothstep(0.10, 0.86, _reach))
 	_aim_head(delta)
@@ -392,22 +412,29 @@ func _animate_face(delta: float) -> void:
 
 func _update_grip() -> void:
 	var shoulder_sway := sin(_gait) * _stride * 0.009
-	var depth := clampf(_carried_size.z * 0.33, 0.025, 0.125)
-	var front := 0.174 + depth + (_reach * 0.055 if has_payload else 0.0)
-	carry_anchor.position = _model.position + Vector3(shoulder_sway, 0.864 - _reach * 0.085, front)
+	var depth := absf(cos(_carry_heading)) * _carried_size.z + absf(sin(_carry_heading)) * _carried_size.x
+	var rear := lerpf(0.175, 0.222, smoothstep(0.12, 0.32, depth))
+	carry_anchor.position = _model.position + Vector3(shoulder_sway, 0.864 - _reach * 0.085, rear + depth * 0.5)
 
 
 func _fit_hands(weight: float) -> void:
-	var interest := _carried_contact if has_payload else _reach_contact
+	var interest := _reach_contact
+	var rotation_basis := _reach_basis
+	if has_payload:
+		if _carry_locked:
+			interest = carry_anchor.global_position
+			rotation_basis = payload_basis()
+		elif _carried_contact.is_finite():
+			interest = to_global(_carried_contact)
+			rotation_basis = global_basis * _carried_basis
 	if not interest.is_finite() or weight <= 0.001:
 		return
 	var size := _carried_size if has_payload else _reach_size
-	var rotation_basis := _carried_basis if has_payload else _reach_basis
 	var axes := rotation_basis.orthonormalized().inverse()
 	var cross_width := (axes * global_basis.x).abs().dot(size)
 	var front_depth := (axes * global_basis.z).abs().dot(size)
 	var span := minf(cross_width * (0.46 if has_payload else 0.39), 0.218)
-	var near_edge := front_depth * (0.28 if has_payload else 0.49)
+	var near_edge := front_depth * (0.435 if has_payload else 0.49)
 	var grip_line := -global_basis.z * near_edge
 	var limit := size * 0.5
 	for side: String in ["L", "R"]:
