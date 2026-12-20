@@ -172,6 +172,10 @@ func set_payload_frame(size: Vector3, heading: float, fresh: bool) -> void:
 	_update_grip()
 
 
+func lift_payload(distance: float) -> void:
+	carry_anchor.position.y += distance
+
+
 func payload_basis() -> Basis:
 	return global_basis.orthonormalized() * Basis(Vector3.UP, _carry_heading)
 
@@ -249,7 +253,6 @@ func _physics_process(delta: float) -> void:
 	_time += delta
 	_step_route(delta)
 	_animate(delta)
-	pose_updated.emit(delta)
 
 
 func _step_route(delta: float) -> void:
@@ -362,6 +365,8 @@ func _animate(delta: float) -> void:
 	_joint("HandR", Vector3(0, 0, sin(_time * 7.0) * _hand * 0.09))
 	_carry_heading = lerp_angle(_carry_heading, _carry_target_heading, 1.0 - exp(-16.0 * delta))
 	_update_grip()
+	if delta > 0.0:
+		pose_updated.emit(delta)
 	_fit_hands(1.0 if has_payload else smoothstep(0.10, 0.86, _reach))
 	_aim_head(delta)
 	_animate_face(delta)

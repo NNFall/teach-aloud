@@ -7,6 +7,11 @@ const MIN_CARRY_CLEARANCE := 0.010
 const PICKUP_SETTLE_TIME := 0.30
 const MIN_WALK_SPEED := 0.35
 const MIN_TURN_SPEED := 0.60
+const TABLE_PENETRATION_TOLERANCE := 0.008
+const BOX_FACES := [
+	[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1],
+	[2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3],
+]
 
 var outcomes: Array[Dictionary] = []
 var manager: Node3D
@@ -14,6 +19,8 @@ var world: Node3D
 var teacher: Node3D
 var _carry_frames := {"pickup": 0, "walk": 0, "turn": 0, "place": 0}
 var _carry_clearance := {"walk": INF, "turn": INF}
+var _table_frames := {"pickup": 0, "approach": 0, "place": 0}
+var _table_clearance := {"pickup": INF, "approach": INF, "place": INF}
 
 
 func _initialize() -> void:
@@ -44,7 +51,7 @@ func _test() -> void:
 				return
 
 	var red_before: Vector3 = world.target_position("red_box")
-	if not await _box_on_teacher_desk("default placement"):
+	if not await _box_on_teacher_desk("default placement", "desk_1"):
 		return
 	if red_before.distance_to(world.target_position("red_box")) > 0.001:
 		_bad("red box moved")
@@ -53,9 +60,11 @@ func _test() -> void:
 	var placement: Vector3 = world.place_position("desk_2", "blue_box")
 	print("right bench placement ", placement)
 	world.release_item("blue_box", placement)
-	if not await _box_on_teacher_desk("moved to right bench"):
+	if not await _box_on_teacher_desk("moved to right bench", "desk_2"):
 		return
 	if not _verify_carry_clearance():
+		return
+	if not _verify_table_clearance():
 		return
 
 	for corner: String in ["corner_1", "corner_2"]:
@@ -133,7 +142,7 @@ func _test() -> void:
 	quit(0)
 
 
-func _box_on_teacher_desk(label: String) -> bool:
+func _box_on_teacher_desk(label: String, source: String) -> bool:
 	var destination: Vector3 = world.place_position("teacher_desk", "blue_box")
 	var leo: Node3D = manager.actors["leo"]
 	var chest := leo.find_child("Body", true, false) as Node3D
@@ -142,6 +151,12 @@ func _box_on_teacher_desk(label: String) -> bool:
 		return false
 	var box: Node3D = world.items["blue_box"]["node"]
 	var half_size: Vector3 = world.items["blue_box"]["size"] * 0.5
+	var box_bounds := AABB(Vector3(-half_size.x, 0.0, -half_size.z), half_size * 2.0)
+	var source_table: AABB = world.box_for(source)
+	var teacher_table: AABB = world.box_for("teacher_desk")
+	if not source_table.has_volume() or not teacher_table.has_volume():
+		_bad("missing classroom table geometry for %s" % label)
+		return false
 	var step_time := 1.0 / Engine.physics_ticks_per_second
 	manager.execute("leo", [
 		{"verb": "take", "object": "blue_box"},
@@ -167,6 +182,11 @@ func _box_on_teacher_desk(label: String) -> bool:
 			hold_time += step_time
 			var turn_speed := absf(angle_difference(yaw, leo.rotation.y)) / step_time
 			_sample_carry(leo, chest, box, half_size, hold_time, gap / step_time, turn_speed)
+			var pose := box.global_transform
+			if hold_time < PICKUP_SETTLE_TIME:
+				_sample_table("pickup", pose, box_bounds, source_table)
+			var table_phase := "place" if manager._placements.has("leo") else "approach"
+			_sample_table(table_phase, pose, box_bounds, teacher_table)
 		at = point
 		yaw = leo.rotation.y
 		if not outcomes.is_empty():
@@ -219,6 +239,49 @@ func _verify_carry_clearance() -> bool:
 	if _carry_clearance["walk"] < MIN_CARRY_CLEARANCE or _carry_clearance["turn"] < MIN_CARRY_CLEARANCE:
 		_bad("blue box needs at least %.3f m of clearance ahead of Leo's hoodie while walking and turning" % MIN_CARRY_CLEARANCE)
 		return false
+	return true
+
+
+func _sample_table(phase: String, pose: Transform3D, box_bounds: AABB, table: AABB) -> void:
+	var broad := pose * box_bounds
+	if broad.end.x <= table.position.x or broad.position.x >= table.end.x \
+			or broad.end.z <= table.position.z or broad.position.z >= table.end.z:
+		return
+	var vertices := PackedVector3Array()
+	for index in 8:
+		vertices.append(pose * box_bounds.get_endpoint(index))
+	# Clip the oriented faces to the table footprint so a low corner outside the table never counts.
+	var edges := [Plane(Vector3.LEFT, -table.position.x), Plane(Vector3.RIGHT, table.end.x),
+		Plane(Vector3.FORWARD, -table.position.z), Plane(Vector3.BACK, table.end.z)]
+	var lowest := INF
+	for face: Array in BOX_FACES:
+		var polygon := PackedVector3Array()
+		for vertex: int in face:
+			polygon.append(vertices[vertex])
+		for edge: Plane in edges:
+			polygon = Geometry3D.clip_polygon(polygon, edge)
+			if polygon.is_empty():
+				break
+		for point: Vector3 in polygon:
+			lowest = minf(lowest, point.y)
+	if not is_finite(lowest):
+		return
+	_table_frames[phase] += 1
+	_table_clearance[phase] = minf(_table_clearance[phase], lowest - table.end.y)
+
+
+func _verify_table_clearance() -> bool:
+	print("vertical clearance over table: pickup %.3f m (%d frames); approach %.3f m (%d frames); place %.3f m (%d frames)" % [
+		_table_clearance["pickup"], _table_frames["pickup"], _table_clearance["approach"], _table_frames["approach"],
+		_table_clearance["place"], _table_frames["place"],
+	])
+	for phase: String in _table_frames:
+		if _table_frames[phase] < 2:
+			_bad("table clearance sampling missed %s" % phase)
+			return false
+		if _table_clearance[phase] < -TABLE_PENETRATION_TOLERANCE:
+			_bad("blue box penetrated the tabletop by more than %.3f m during %s" % [TABLE_PENETRATION_TOLERANCE, phase])
+			return false
 	return true
 
 

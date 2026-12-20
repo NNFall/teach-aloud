@@ -14,6 +14,8 @@ const GIVE_REACH: float = 0.96
 const QUEUE_LIMIT: int = 8
 const PLACE_SECONDS: float = 0.41
 const PICKUP_SECONDS: float = 0.23
+const TABLE_LEAD: float = 0.30
+const TABLE_CLEARANCE: float = 0.026
 
 var actors: Dictionary = {}
 var _world
@@ -30,6 +32,9 @@ var _serial: int = 0
 var _attention: Dictionary = {}
 var _prop_turn: Dictionary = {}
 var _placements: Dictionary = {}
+var _worktops: Dictionary = {}
+var _pickup_worktops: Dictionary = {}
+var _drop_worktops: Dictionary = {}
 var _payload_blends: Dictionary = {}
 
 
@@ -221,6 +226,7 @@ func _take(actor: String, id: String, token: int) -> String:
 		failure = _cannot_take(actor, id)
 		return failure if not failure.is_empty() else "I can't take it."
 	pupil.has_payload = true
+	_pickup_worktops[actor] = _pickup_worktop(mesh.global_transform, size)
 	_prop_turn.erase(id)
 	pupil.set_reaching(false)
 	await _pause(actor, token, 0.26)
@@ -232,6 +238,7 @@ func _place(actor: String, id: String, target: String, token: int) -> String:
 		return "I don't have it."
 	if not _world.has_target(target):
 		return "Where should I put it?"
+	_drop_worktops[actor] = _worktops.get(target, {})
 	if not await _approach(actor, target, id, "place", token):
 		return "I can't put it there."
 	var pupil = actors[actor]
@@ -257,6 +264,7 @@ func _place(actor: String, id: String, target: String, token: int) -> String:
 	if not _in_reach(pupil.global_position, latest, "place") or latest.distance_to(point) > 0.045:
 		return "There's no room now."
 	_placements.erase(actor)
+	_drop_worktops.erase(actor)
 	_world.release_item(id, latest)
 	pupil.has_payload = false
 	pupil.set_reaching(false)
@@ -373,6 +381,7 @@ func _stop(actor: String) -> void:
 func _finish(actor: String, success: bool, message: String) -> void:
 	_queues.erase(actor)
 	_placements.erase(actor)
+	_drop_worktops.erase(actor)
 	var pupil = actors[actor]
 	pupil.stop_walking()
 	pupil.set_reaching(false)
@@ -518,6 +527,8 @@ func _build_map(colliders: Array) -> void:
 		elif id == "chair_4_1":
 			_chairs["mia"] = Vector3(at.x, 0, at.z)
 		var footprint := Rect2(_flat(low), _flat(size))
+		if id == "teacher_desk" or id.begins_with("desk_"):
+			_worktops[id] = {"rect": footprint, "height": high.y}
 		_obstacles.append({"rect": footprint, "low": low.y, "high": high.y})
 		_blocked.append(footprint.grow(CLEARANCE))
 
@@ -760,6 +771,7 @@ func _on_pupil_pose_updated(delta: float, actor: String) -> void:
 	var held := _held_item(actor)
 	if held.is_empty():
 		_payload_blends.erase(actor)
+		_pickup_worktops.erase(actor)
 		actors[actor].track_payload(Vector3.INF, Vector3.ONE * 0.10)
 	else:
 		_update_payload(actor, held, delta)
@@ -815,23 +827,72 @@ func _update_payload(actor: String, id: String, delta: float) -> void:
 	pupil.set_payload_frame(size, float(_prop_turn.get(id, 0.0)), fresh)
 
 	var attached := not placing and float(blend["elapsed"]) >= PICKUP_SECONDS
+	var drop_table: Dictionary = _drop_worktops.get(actor, {})
 	if placing:
 		var move: Dictionary = _placements[actor]
 		move["elapsed"] = float(move["elapsed"]) + delta
 		var t := smoothstep(0.0, PLACE_SECONDS, float(move["elapsed"]))
 		var start: Vector3 = move["from"]
 		var end: Vector3 = move["to"]
-		model.global_position = start.lerp(end, t) + Vector3.UP * sin(t * PI) * 0.12
-		model.quaternion = model.quaternion.slerp(Quaternion.IDENTITY, 1.0 - exp(-10.0 * delta))
+		var local_rotation := model.quaternion.slerp(Quaternion.IDENTITY, 1.0 - exp(-10.0 * delta))
+		var settle := Transform3D(Basis(local_rotation), start.lerp(end, t) + Vector3.UP * sin(t * PI) * 0.12)
+		settle.origin.y += _worktop_lift(settle, size, drop_table, 0.0)
+		model.global_transform = settle
 	else:
 		var basis: Basis = pupil.payload_basis()
 		var base: Vector3 = pupil.carry_anchor.global_position - basis.y * size.y * 0.5
 		var target := Transform3D(basis, base)
+		var pickup_table: Dictionary = _pickup_worktops.get(actor, {})
+		var lift_at_source := _worktop_lift(target, size, pickup_table, TABLE_CLEARANCE)
+		var lift := maxf(lift_at_source, _worktop_lift(target, size, drop_table, TABLE_CLEARANCE))
+		pupil.lift_payload(lift)
+		target.origin.y += lift
 		if attached:
 			model.global_transform = target
+			if not pickup_table.is_empty() and _worktop_gap(target, size, pickup_table) >= TABLE_LEAD:
+				_pickup_worktops.erase(actor)
 		else:
 			# Blend in the pupil frame so translation and turns never trail behind.
 			var source: Transform3D = blend["from"]
 			var t := smoothstep(0.0, PICKUP_SECONDS, float(blend["elapsed"]))
-			model.global_transform = (frame * source).interpolate_with(target, t)
+			var pickup := (frame * source).interpolate_with(target, t)
+			pickup.origin.y += maxf(
+				_worktop_lift(pickup, size, pickup_table, TABLE_CLEARANCE * t),
+				_worktop_lift(pickup, size, drop_table, TABLE_CLEARANCE * t),
+			)
+			model.global_transform = pickup
 	pupil.track_payload(model.global_position + model.global_basis.y * size.y * 0.5, size, model.global_basis, attached)
+
+
+func _pickup_worktop(pose: Transform3D, size: Vector3) -> Dictionary:
+	for id: String in _worktops:
+		var table: Dictionary = _worktops[id]
+		var height: float = table["height"]
+		if absf(_payload_lowest_y(pose, size) - height) < 0.044 and _worktop_gap(pose, size, table) <= 0.001:
+			return table
+	return {}
+
+
+func _payload_lowest_y(pose: Transform3D, size: Vector3) -> float:
+	var middle := pose * (Vector3.UP * size.y * 0.5)
+	var half_height := (pose.basis.transposed() * Vector3.UP).abs().dot(size * 0.5)
+	return middle.y - half_height
+
+
+func _worktop_gap(pose: Transform3D, size: Vector3, table: Dictionary) -> float:
+	var middle := _flat(pose * (Vector3.UP * size.y * 0.5))
+	var turn := pose.basis.transposed()
+	var half := size * 0.5
+	var extent := Vector2((turn * Vector3.RIGHT).abs().dot(half), (turn * Vector3.BACK).abs().dot(half))
+	var rect: Rect2 = table["rect"]
+	var separation := (rect.position - middle - extent).max(middle - extent - rect.end)
+	return separation.max(Vector2.ZERO).length()
+
+
+func _worktop_lift(pose: Transform3D, size: Vector3, table: Dictionary, clearance: float) -> float:
+	if table.is_empty():
+		return 0.0
+	var gap := _worktop_gap(pose, size, table)
+	var height: float = table["height"]
+	var required := maxf(0.0, height + clearance - _payload_lowest_y(pose, size))
+	return required * (1.0 - smoothstep(0.0, TABLE_LEAD, gap))
