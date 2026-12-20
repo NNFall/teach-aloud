@@ -49,6 +49,7 @@ const MINI_LESSONS := [
 	},
 ]
 
+var course = preload("res://scripts/course.gd").new()
 var _game
 var _step := Step.GREET
 var _completed: Array[bool] = [false, false, false, false, false, false, false]
@@ -81,6 +82,8 @@ var _bold: FontVariation
 
 func setup(game: Node) -> void:
 	_game = game
+	course.setup(not game._test_mode, game.session._practice_pool)
+	_game.ui.practice_dictionary_loaded.connect(import_course_words)
 	name = "FirstLessonGuide"
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -95,6 +98,119 @@ func setup(game: Node) -> void:
 	_render()
 
 
+func mark_course_hint() -> void:
+	course.note_hint()
+
+
+func has_course_hint() -> bool:
+	return course.active() and course.used_hint
+
+
+func course_cue() -> String:
+	if not course.active() or course.finished():
+		return ""
+	return str(course.target().get("prompt", ""))
+
+
+func continue_course() -> void:
+	if not course.finished():
+		_game.ui.notify("M — карта занятий. Сначала закончи текущее задание." if course.active() else "M — карта занятий.")
+		return
+	if course.is_review():
+		if not start_course(-1) and course.profile.words.is_empty():
+			_game.open_course_map()
+	elif course.index + 1 < course.LESSONS.size():
+		start_course(course.index + 1)
+	else:
+		_game.open_course_map()
+
+
+func start_course(choice: int) -> bool:
+	var reviewing := choice < 0
+	if not _can_change_practice():
+		return false
+	if course.active() and not course.finished() and (course.is_review() if reviewing else course.index == choice):
+		_reveal_card()
+		return true
+	if not (course.start_review() if reviewing else course.start_lesson(choice)):
+		return false
+	_lesson_index = 0
+	_reset_practice()
+	_course_refresh()
+	return true
+
+
+func import_course_words(path: String) -> void:
+	var found: int = course.profile.import_csv(path)
+	_game.ui.show_course_import(found)
+	if found >= 0 and course.is_review() and not course.finished():
+		course.leave()
+		_step = Step.GREET
+		_completed.fill(false)
+		_reset_practice()
+		_render()
+
+
+func _course_refresh() -> void:
+	_words = course.words()
+	_game.session.set_practice_words(_words)
+	_reveal_card()
+
+
+func _course_change(advanced: bool) -> void:
+	if advanced:
+		_course_refresh()
+		if course.profile.save_failed:
+			_game.ui.notify("Не удалось сохранить прогресс карты.", 5.0)
+	else:
+		_render_course()
+
+
+func _render_course() -> void:
+	var task: Dictionary = course.target()
+	var finished: bool = course.finished()
+	var repeating: bool = course.is_review()
+	_heading.text = "Повторение D24" if repeating else "Занятие %d из 12" % [course.index + 1]
+	_progress.text = "%d / %d" % [course.step, course.count()]
+	_title.text = "Слово засчитано" if repeating and finished else ("Занятие пройдено" if finished else str(task.label))
+	_body.text = str(task.get("prompt", ""))
+	_word_report.hide()
+	_controls.show()
+	_footer.text = "M  Карта     V  Слово     H  Подсказка\nG  Свернуть     L  Свободные сценки"
+	var tip := "Пробел — говорить. Enter — текст."
+	if finished:
+		var result := "С подсказкой" if course.assisted else "Самостоятельно"
+		if repeating:
+			_body.text = result + " · " + str(course.repeat_task.word) + "\nВ другой раз ситуация изменится."
+		elif course.profile.completed.size() == course.LESSONS.size():
+			_body.text = result + ". Все 12 занятий пройдены. Потренируй слова в новых ситуациях."
+		else:
+			_body.text = result + ". Выбери следующее занятие или повтори слова."
+		tip = "N  Дальше     M  Карта     B  Разбор"
+		_footer.text = "G  Свернуть     L  Другие сценки"
+	else:
+		if repeating:
+			_word_report.text = "Вспомни · " + str(course.repeat_task.ru)
+			_word_report.show()
+		if course.revealed:
+			_word_report.text = "С подсказкой · " + _words[0]
+			_word_report.show()
+		if task.get("delivery", false) and _box_on_teacher_desk():
+			tip = "Коробка уже на столе. На E перенеси её на парту перед поручением."
+		elif not course.message.is_empty():
+			tip = course.message
+		elif course.step > 0:
+			tip = "✓ " + course.last_label + "  ·  Пробел / Enter"
+	_controls.text = tip
+	for i in _segments.size():
+		var bar := _segments[i]
+		bar.visible = i < course.count()
+		if bar.visible:
+			var tint := GREEN if i < course.step else (Color(0.82, 0.63, 0.34) if i == course.step else LINE)
+			bar.add_theme_stylebox_override("panel", _rounded(tint, 2))
+	_fit_card()
+
+
 func toggle() -> void:
 	_collapsed = not _collapsed
 	_card.visible = not _collapsed
@@ -102,6 +218,9 @@ func toggle() -> void:
 
 
 func previous_step() -> void:
+	if course.active():
+		_game.ui.notify("M — карта занятий. На карте шаги засчитываются по твоей фразе.")
+		return
 	if _lesson_index != 0:
 		_mini_step = maxi(_mini_step - 1, 0)
 		_render()
@@ -110,6 +229,9 @@ func previous_step() -> void:
 
 
 func next_step() -> void:
+	if course.active():
+		_game.ui.notify("M — карта занятий. На карте шаги засчитываются по твоей фразе.")
+		return
 	if _lesson_index != 0:
 		_mini_step = mini(_mini_step + 1, _mini_prompts().size())
 		_render()
@@ -120,6 +242,7 @@ func next_step() -> void:
 func cycle_lesson() -> void:
 	if not _can_change_practice():
 		return
+	course.leave()
 	_lesson_index = (_lesson_index + 1) % (MINI_LESSONS.size() + 1)
 	_step = Step.GREET
 	_completed.fill(false)
@@ -156,6 +279,14 @@ func _reset_practice() -> void:
 
 
 func pick_words() -> void:
+	if course.active():
+		if course.finished():
+			_game.open_course_map()
+		elif _can_change_practice():
+			course.reveal()
+			_game.session.mark_hint_used()
+			_reveal_card()
+		return
 	var replay := _lesson_index != 0 and _practice_finished()
 	if not _can_change_practice():
 		return
@@ -178,16 +309,20 @@ func pick_words() -> void:
 
 func practice_context() -> Dictionary:
 	var lesson: String = "Первый урок. Приветствие, ответ ученику, поручение с коробкой и объяснение про кубик."
-	if _lesson_index != 0:
+	if course.active():
+		lesson = course.description()
+	elif _lesson_index != 0:
 		lesson = MINI_LESSONS[_lesson_index - 1]["lesson"]
 	return {
 		"lesson": lesson, "prompt": _body.text, "words": _words.duplicate(),
 		"turns": _practice_turns.duplicate(true), "recent_turns": _recent_turns.duplicate(true),
-		"id": _practice_id, "run_id": _practice_id, "completed": _practice_finished(), "mini": _lesson_index != 0,
+		"id": _practice_id, "run_id": _practice_id, "completed": _practice_finished(), "mini": _lesson_index != 0 or course.active(), "hidden_words": course.active() and not course.revealed,
 	}
 
 
 func _practice_finished() -> bool:
+	if course.active():
+		return course.finished()
 	return _step == Step.FREE if _lesson_index == 0 else _mini_step >= _mini_prompts().size()
 
 
@@ -205,7 +340,7 @@ func _process(delta: float) -> void:
 	if _game == null:
 		return
 	visible = not (get_tree().paused or _game.ui.is_menu() or _game.ui.is_editing() or _game._import_dialog)
-	if _lesson_index != 0:
+	if course.active() or _lesson_index != 0:
 		return
 	match _step:
 		Step.PRESENT:
@@ -226,7 +361,7 @@ func _turn_recorded(row: Dictionary) -> void:
 		return
 	var role := str(row.get("role", ""))
 	var actor := str(row.get("actor", ""))
-	var accepted_teacher: bool = role == "teacher" and row.get("input") in ["text", "voice"] and row.get("mode") != "uncertain"
+	var accepted_teacher: bool = role == "teacher" and row.get("input") in ["text", "voice"] and row.get("mode") in ["independent", "with_hint"] and not row.get("uncertain", false)
 	if accepted_teacher or role == "student":
 		_add_turn(_recent_turns, row)
 	var finished := _practice_finished()
@@ -234,11 +369,15 @@ func _turn_recorded(row: Dictionary) -> void:
 		_awaiting_last_reply = not finished
 		if not finished:
 			_add_turn(_practice_turns, row)
-		if not finished or _lesson_index == 0:
+		if not course.active() and (not finished or _lesson_index == 0):
 			_count_words(text)
 	elif role == "student" and (not finished or _awaiting_last_reply):
 		_add_turn(_practice_turns, row)
 		_awaiting_last_reply = false
+	if course.active():
+		if accepted_teacher and not finished:
+			_course_change(course.submit(row))
+		return
 	if _lesson_index != 0:
 		if accepted_teacher and not finished:
 			_mini_turns += 1
@@ -274,6 +413,10 @@ func _count_words(text: String) -> void:
 
 
 func _pupil_action_finished(actor: String, action: Dictionary, success: bool) -> void:
+	if course.active():
+		if course.target().get("delivery", false):
+			_course_change(course.delivery(actor, action, success, _box_on_teacher_desk()))
+		return
 	if _lesson_index != 0 or _step != Step.BOX or not success or not _game.students.actors.has(actor):
 		return
 	if action.get("verb") == "place" and action.get("object") == "blue_box" and action.get("target") == "teacher_desk" and _box_on_teacher_desk():
@@ -281,6 +424,10 @@ func _pupil_action_finished(actor: String, action: Dictionary, success: bool) ->
 
 
 func _interaction_event(event: Dictionary) -> void:
+	if course.active():
+		if event.get("object") in ["cube", "blue_box"] and not course.finished():
+			_course_change(course.interaction(event))
+		return
 	if _lesson_index == 0 and _step == Step.CUBE and event.get("actor") == "teacher" and event.get("verb") == "show" and event.get("object") == "cube" and event.get("ok", false):
 		if _game.world.held_by("teacher") == "cube":
 			_complete_step()
@@ -364,7 +511,7 @@ func _build() -> void:
 
 	_badge = _paper_panel()
 	_badge.name = "FirstLessonBadge"
-	_badge.add_child(_label("G   Открыть урок", 13, GREEN, true))
+	_badge.add_child(_label("G  Урок    M  Карта", 13, GREEN, true))
 	_badge.hide()
 
 
@@ -418,6 +565,9 @@ func _fit_card() -> void:
 
 
 func _render() -> void:
+	if course.active():
+		_render_course()
+		return
 	if _lesson_index != 0:
 		_render_mini_lesson()
 		return
@@ -473,7 +623,7 @@ func _render_footer() -> void:
 	var words_key := "V  Слова" if _words.is_empty() else "V  Сменить слова"
 	if _lesson_index != 0 and _practice_finished():
 		words_key = "V  Ещё раз со словами"
-	_footer.text = navigation + "\nL  Другой урок    " + words_key
+	_footer.text = navigation + "\nM  Карта    L  Сценки    " + words_key
 
 
 func _refresh_instruction() -> void:

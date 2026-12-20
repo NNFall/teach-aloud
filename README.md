@@ -27,6 +27,16 @@ To make the Windows executable, install the matching Godot 4.8 export templates 
 .\tools\build.ps1 -GodotConsoleExe (Get-Command godot -CommandType Application).Source
 ```
 
+## Start with one word
+
+Press **M** for the lesson map or launch the game with `-- --lessons`. Pick the first node with **Enter**. You can greet the class with one word. Hold **Space** while speaking, or use **Enter** to type. After the pupil finishes, **N** starts the next exercise. **M** returns to the map.
+
+![First three lessons completed and a word due for review](docs/images/course-map.png)
+
+The 12 short lessons progress from naming objects to short requests, two-turn conversations and three-turn teaching tasks. Two tasks also check events in the room, including a pupil delivering the correct box. **V** reveals a keyword, **H** requests help, and **B** reviews your attempts. **L** leaves the course for the free practice scenes.
+
+Load a D24 CSV in **Esc → История занятия**. The map can use 40 classroom terms in three situations each. A new task gives a Russian cue before you see any English. The game checks words, common forms, selected context clues and question patterns. It can miss valid alternatives. Successful recalls gradually space out practice. A hint brings the word back sooner. Local progress keeps your best result for each completed lesson.
+
 ## Teach a two-turn lesson
 
 1. Press **L** once for a short introduction, **Tab** to pick Leo or Max and **V** for up to two optional vocabulary targets. Hold **Space** while talking, or use **Enter** to type. Wait for the pupil to reply.
@@ -64,6 +74,10 @@ After importing the project assets, run the navigation, gesture and lesson check
 & godot --headless --path game --fixed-fps 60 --script ../tests/gestures.gd -- --no-service
 & godot --headless --path game --fixed-fps 60 --script ../tests/lesson.gd -- --no-service
 & godot --headless --path game --fixed-fps 60 --script ../tests/gait.gd
+foreach ($test in 'course_context', 'course_lexicon', 'course_progress', 'course_map_ui') {
+    & godot --headless --audio-driver Dummy --path game --script "../tests/$test.gd"
+}
+& godot --headless --audio-driver Dummy --path game --fixed-fps 60 --script ../tests/course_play.gd -- --no-service
 foreach ($test in 'guide', 'highlight', 'listening', 'line_card', 'line_feedback') {
     & godot --headless --audio-driver Dummy --path game --script "../tests/$test.gd" -- --no-service
 }

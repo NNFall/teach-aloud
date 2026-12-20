@@ -16,8 +16,10 @@ import wave
 from coach import CoachInputError, coach_response
 from line_feedback import LineFeedbackInputError, line_feedback
 from dialogue import (ACTORS, QUESTION_INSTRUCTIONS, QUESTION_SCHEMA, SLIDE_INSTRUCTIONS,
-                      SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA, actor_for_context,
-                      allowed_actions, one_phrase, turn_result, unrecognized_result)
+                      REPLY_INSTRUCTIONS, REPLY_SCHEMA, SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA,
+                      actor_for_context, allowed_actions, current_pending, dialogue_repair_reason,
+                      incomplete_utterance, model_context, one_phrase, safe_dialogue_fallback,
+                      turn_result, unrecognized_result)
 from openai_client import APIError, OpenAIClient
 
 
@@ -93,8 +95,13 @@ class Lesson:
     def __init__(self, api):
         self.api = api
 
-    def _checked_plan(self, data, transcript, context, image, started):
+    def _check_turn(self, data, transcript, context, image, started):
         response = turn_result(data, transcript, context)
+        if incomplete_utterance(transcript):
+            return response
+        reason = dialogue_repair_reason(data, response, context)
+        if reason:
+            return self._repair_reply(response, context, image, reason, started)
         # A proposed plan can have a malformed ID even when the utterance was
         # transcribed perfectly. Repair the plan once, before executing anything.
         if (response["actions"] or response["speech"] != "Can you show me?"
@@ -108,7 +115,7 @@ request and the scene again. Return a complete new plan using exact IDs. Never
 put an object in the target field of take. A two-step order requires both steps.
 If you cannot identify a reference, ask a clarifying question with no actions.
 """
-        payload = json.dumps({"teacher_text": transcript, "scene": context}, ensure_ascii=False)
+        payload = json.dumps({"teacher_text": transcript, "scene": model_context(context)}, ensure_ascii=False)
         try:
             proposal = self.api.structured_response("pupil_turn", instructions, TURN_SCHEMA, payload, image)
         except APIError as error:
@@ -116,6 +123,26 @@ If you cannot identify a reference, ask a clarifying question with no actions.
                 raise
             return response
         return turn_result(proposal, transcript, context)
+
+    def _repair_reply(self, original, context, image, reason, started):
+        fallback = {**original, "speech": safe_dialogue_fallback(original, context, reason)}
+        if time.monotonic() - started > 24:
+            return fallback
+        LOG.info("stage=dialogue retry=1 reason=%s", reason)
+        transcript = original["transcript"]
+        payload = json.dumps({"teacher_text": transcript, "scene": model_context(context)}, ensure_ascii=False)
+        try:
+            proposal = self.api.structured_response("pupil_reply", REPLY_INSTRUCTIONS,
+                                                    REPLY_SCHEMA, payload, image)
+        except APIError as error:
+            if error.blocked:
+                raise
+            return fallback
+        # A dialogue repair never authorizes gameplay, even for a malformed
+        # provider response. Validate the new speech against the same evidence.
+        reply = {"speech": proposal.get("speech"), "actions": []}
+        repaired = turn_result(reply, transcript, context)
+        return fallback if dialogue_repair_reason(reply, repaired, context) else repaired
 
     def turn(self, body):
         started = time.monotonic()
@@ -127,6 +154,10 @@ If you cannot identify a reference, ask a clarifying question with no actions.
         if ("audio" in body) == ("text" in body):
             raise RequestError("Send one input field: text or audio.")
         image = read_png(body["slide_image"]) if "slide_image" in body else None
+        slide = context.get("slide")
+        if isinstance(slide, dict) and slide.get("active") is False:
+            image = None
+        checked_context = {**context, "pending": current_pending(context)}
         if "text" in body:
             transcript = body["text"]
             if not isinstance(transcript, str) or len(transcript) > MAX_INPUT_CHARS:
@@ -139,8 +170,8 @@ If you cannot identify a reference, ask a clarifying question with no actions.
             data, transcript, uncertain = self.api.voice_turn(wav_bytes, context, image)
             if uncertain or not transcript or len(transcript) > MAX_INPUT_CHARS:
                 return unrecognized_result(transcript[:MAX_INPUT_CHARS], context)
-            return self._checked_plan(data, transcript, context, image, started)
-        model_input = json.dumps({"teacher_text": transcript, "scene": context}, ensure_ascii=False)
+            return self._check_turn(data, transcript, checked_context, image, started)
+        model_input = json.dumps({"teacher_text": transcript, "scene": model_context(context)}, ensure_ascii=False)
         if context.get("request_kind") == "student_question":
             # Q is a UI operation, not a teacher sentence that can be answered "Okay".
             result = self.api.structured_response("student_question", QUESTION_INSTRUCTIONS,
@@ -150,9 +181,11 @@ If you cannot identify a reference, ask a clarifying question with no actions.
                 question = "What are we building today?"
             return {"ok": True, "actor": actor_for_context(context), "actions": [],
                     "speech": question, "transcript": "", "uncertain": False}
+        if incomplete_utterance(transcript):
+            return turn_result({}, transcript, checked_context)
         data = self.api.structured_response("pupil_turn", TURN_INSTRUCTIONS,
                                             TURN_SCHEMA, model_input, image)
-        return self._checked_plan(data, transcript, context, image, started)
+        return self._check_turn(data, transcript, checked_context, image, started)
 
     def coach(self, body):
         try:

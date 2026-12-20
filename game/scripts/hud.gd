@@ -102,6 +102,7 @@ var _recording: bool = false
 var _voice_state: String = "unavailable"
 var _held: String = ""
 var _menu_open: bool = false
+var _course_open := false
 var _editing: bool = false
 var _syncing: bool = false
 var _toast_generation: int = 0
@@ -510,7 +511,7 @@ func _build_bottom_bar() -> void:
 	hints.add_child(_key_hint("E", "взаимодействовать"))
 	hints.add_child(_key_hint("Enter", "написать"))
 	hints.add_child(_key_hint("Пробел", "удерживай и говори"))
-	hints.add_child(_key_hint("C", "курсор"))
+	hints.add_child(_key_hint("M", "карта"))
 	hints.add_child(_key_hint("H", "подсказка"))
 	hints.add_child(_key_hint("Esc", "меню"))
 
@@ -658,7 +659,11 @@ func _build_menu() -> void:
 	_pages["pause"] = pause
 	stack.add_child(pause)
 	_fill(pause)
-	_emit_button(pause, "Продолжить урок", "resume", true)
+	var lesson_menu := HBoxContainer.new()
+	lesson_menu.add_theme_constant_override("separation", 8)
+	pause.add_child(lesson_menu)
+	_emit_button(lesson_menu, "Продолжить урок", "resume", true)
+	_emit_button(lesson_menu, "Карта занятий    M", "course")
 	var settings = _button("Настройки звука и ИИ")
 	pause.add_child(settings)
 	settings.pressed.connect(func() -> void: _show_page("settings"))
@@ -875,14 +880,15 @@ func _build_controls_page(stack: Control) -> void:
 	for item in [
 		["Q", "попросить ученика задать вопрос"],
 		["Tab", "выбрать ученика"],
+		["M", "карта занятий и повторение D24"],
 		["G", "открыть / закрыть сценарий урока"],
 		["[ / ]", "предыдущий / следующий шаг"],
 		["L", "сменить сценарий"],
-		["V", "получить слова для тренировки"],
+		["V", "открыть слово или выбрать слова"],
 		["Enter", "написать реплику"],
 		["Пробел", "удерживать, пока говоришь"],
 		["H", "подсказка помощника"],
-		["B", "разбор последней реплики"],
+		["B", "разбор занятия"],
 		["J / K", "повторить звук / открыть текст"],
 		["Esc", "пауза и настройки"]
 	]:
@@ -1154,8 +1160,21 @@ func set_menu(open: bool) -> void:
 	_refresh_listening()
 
 
+func set_course_visible(value: bool) -> void:
+	_course_open = value
+	_root.visible = not value
+	_refresh_listening()
+
+
+func show_course_import(count: int) -> void:
+	if count >= 0:
+		_history_dictionary_status.text += "  ·  Для карты — %d" % count
+	else:
+		_history_dictionary_status.text += "  ·  Не удалось обновить слова для карты."
+
+
 func is_menu() -> bool:
-	return _menu_open
+	return _menu_open or _course_open
 
 
 func begin_text() -> void:

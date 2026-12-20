@@ -78,5 +78,8 @@ connection.json
 **/*credential*
 **/*recording*
 **/lesson-history.json
+**/practice-words.json
+**/course-progress-v1.json
+**/course-vocabulary-v1.json
 **/settings.cfg
 *.mp4

@@ -289,7 +289,8 @@ func _show_hint(data: Dictionary, requested: Array[String]) -> bool:
 func _sync_hint_words() -> void:
 	var guide := _game.guide as Node
 	var guide_card := guide.get_node_or_null("FirstLessonCard") as Control if guide != null else null
-	_hint_words_label.visible = not (_hint_words_selected and guide_card != null and guide_card.is_visible_in_tree())
+	var hidden: bool = _practice_context().get("hidden_words", false)
+	_hint_words_label.visible = hidden or not (_hint_words_selected and guide_card != null and guide_card.is_visible_in_tree())
 
 
 func _show_review(data: Dictionary, examples: Array[String], hinted: int) -> bool:

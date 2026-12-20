@@ -26,6 +26,7 @@ var session
 var guide
 var coach
 var line_feedback
+var course_map
 
 var _options: Dictionary = {}
 var _ready_for_play := false
@@ -107,6 +108,14 @@ func _ready() -> void:
 	line_feedback = LINE_FEEDBACK.new()
 	add_child(line_feedback)
 	line_feedback.setup(self)
+	course_map = preload("res://scripts/course_map.gd").new()
+	ui.add_child(course_map)
+	course_map.setup()
+	course_map.dismissed.connect(_close_course_map)
+	course_map.selected.connect(_select_course)
+	course_map.review_requested.connect(_select_course.bind(-1))
+	if "--lessons" in OS.get_cmdline_user_args():
+		open_course_map.call_deferred()
 	if not _test_mode:
 		_restore_audio_devices()
 		voice.audio_devices_changed.connect(_audio_devices_changed)
@@ -157,6 +166,11 @@ func _voice_status(cloud_confirmed: bool) -> String:
 func _input(event: InputEvent) -> void:
 	if not _ready_for_play:
 		return
+	if course_map != null and course_map.visible:
+		if event is InputEventKey and event.pressed:
+			if event.echo or course_map.handle_key(_key(event)):
+				get_viewport().set_input_as_handled()
+		return
 	if event is InputEventKey and not event.pressed and _key(event) == KEY_SPACE and voice.recording_trigger == "space":
 		session.finish_recording()
 		get_viewport().set_input_as_handled()
@@ -168,6 +182,8 @@ func _input(event: InputEvent) -> void:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if course_map != null and course_map.visible:
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if _key(event) == KEY_ESCAPE and not _import_dialog:
 			if ui.is_editing():
@@ -233,6 +249,10 @@ func _shortcut(code: int) -> bool:
 			_ask()
 		KEY_TAB:
 			session.active_student = "max" if session.active_student == "leo" else "leo"
+		KEY_M:
+			open_course_map()
+		KEY_N:
+			guide.continue_course()
 		KEY_G:
 			guide.toggle()
 		KEY_BRACKETLEFT:
@@ -263,6 +283,30 @@ func _shortcut(code: int) -> bool:
 		_:
 			return false
 	return true
+
+
+func open_course_map() -> void:
+	if not _ready_for_play or _import_dialog or ui.is_editing() or course_map.visible:
+		return
+	if not guide._can_change_practice():
+		return
+	if ui.is_menu():
+		_set_menu(false)
+	interaction.set_showing(false)
+	ui.set_course_visible(true)
+	course_map.present(guide.course.map_data())
+	_sync_mouse()
+
+
+func _close_course_map() -> void:
+	course_map.hide()
+	ui.set_course_visible(false)
+	_sync_mouse()
+
+
+func _select_course(index: int) -> void:
+	if course_map.visible and guide.start_course(index):
+		_close_course_map()
 
 
 func _command(action: String) -> void:
@@ -302,6 +346,8 @@ func _command(action: String) -> void:
 			session.repeat()
 		"reply_text":
 			session.toggle_reply_text()
+		"course":
+			open_course_map()
 		"history":
 			ui.show_history(session.history.duplicate(true), session.lesson_attempts())
 		"mic_start":

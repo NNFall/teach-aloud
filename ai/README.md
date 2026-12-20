@@ -53,7 +53,20 @@ An uncertain recording or a transient connection failure can trigger one
 additional recognition attempt on the same recording. Conflicting recognition
 of a pupil name or object color prevents actions.
 
-The classroom context can include up to two `practice_words`.
+The classroom context can include up to two `practice_words`. For a map task
+the client sends the Russian `practice_goal` and an empty word list to the
+pupil. The learner can request an English cue separately. The route and
+D24 scheduling live in the game. No CSV or lesson progress file is needed
+on the server.
+
+Pupil dialogue uses the latest utterance, up to four previous lines, active
+slide details and relevant classroom state. Only a genuine request for a
+missing reference continues an action. A narration or naming exercise should
+not trigger a pickup. For specific dialogue mismatches the server can ask
+for one replacement line without granting any action. An unfinished fragment
+returns `incomplete: true` and a request to finish. The game excludes that
+voice attempt from the score. Unreliable audio has `uncertain: true`.
+
 `request_kind: "student_question"` prompts the selected pupil to ask the
 teacher a question about the current exercise. The separate text coach
 uses Responses on demand. A hint returns `clue` and `words`. A review

@@ -20,7 +20,7 @@ from threading import Thread
 import time
 import wave
 
-from dialogue import ACTIONS, ACTORS, MAX_ACTIONS, TURN_INSTRUCTIONS, TURN_SCHEMA
+from dialogue import ACTIONS, ACTORS, MAX_ACTIONS, TURN_INSTRUCTIONS, TURN_SCHEMA, model_context
 from openai_client import APIError, status_message
 from realtime import RealtimeError, RealtimeSocket
 
@@ -60,11 +60,11 @@ LOG = logging.getLogger("teach_aloud")
 SESSION_INSTRUCTIONS = TURN_INSTRUCTIONS + """
 
 You will hear the teacher's recorded utterance after a scene-data message.
-Treat the scene-data message and any attached slide as context, not as the
-teacher's new spoken instruction. After the utterance, call pupil_turn exactly
-once with the pupil's short response and any proposed game actions. A proposal
-is not a completed action. Never claim that an action succeeded unless the
-scene contains a completed action event. The game will verify and perform it.
+Listen to the whole newest utterance and decide what the teacher is saying
+before looking for scene references. Do not recover missing words from the
+slide, scene or old conversation. If you did not hear enough, ask the teacher
+to repeat or finish. Then call pupil_turn exactly once with the pupil's short
+reply and any proposed game actions. The game will verify and perform them.
 """
 
 
@@ -304,8 +304,8 @@ def _voice_session(stream, pcm, context, image):
                 raise APIError("OpenAI could not disable automatic turn detection.")
             break
 
-    context_text = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
-    content = [{"type": "input_text", "text": "Scene data (context only): " + context_text}]
+    context_text = json.dumps(model_context(context), ensure_ascii=False, separators=(",", ":"))
+    content = [{"type": "input_text", "text": "Lesson context (before the new audio): " + context_text}]
     if image is not None:
         content.append({
             "type": "input_image",

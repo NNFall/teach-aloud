@@ -91,7 +91,7 @@ func submit_text(input: String) -> void:
 	if not addressee.is_empty():
 		active_student = addressee
 	var context := get_context()
-	var mode := "with_hint" if _has_hint else "independent"
+	var mode := _attempt_mode()
 	_has_hint = false
 	_remember("teacher", text, active_student, mode, "text")
 	if _test_mode:
@@ -159,6 +159,8 @@ func give_floor() -> void:
 	if not _test_mode and not _require_service():
 		return
 	var actor := active_student
+	# Asking the pupil a new question ends any earlier request for a reference.
+	_clarifications.erase(actor)
 	var page: Dictionary = slides.context()
 	students.set_hand(actor, true)
 	if not _test_mode:
@@ -195,11 +197,19 @@ func _test_question(actor: String, page: Dictionary) -> void:
 		_deliver(actor, "What are we making today?", "question")
 
 
+func _attempt_mode() -> String:
+	var exposed: bool = is_instance_valid(practice_guide) and practice_guide.has_method("has_course_hint") and practice_guide.has_course_hint()
+	return "with_hint" if _has_hint or exposed else "independent"
+
+
 func mark_hint_used() -> void:
 	_has_hint = true
+	if is_instance_valid(practice_guide) and practice_guide.has_method("mark_course_hint"):
+		practice_guide.mark_course_hint()
 
 
 func begin_practice() -> void:
+	ui.hide_speech()
 	# Keep saved attempts and the last recording available for recap and replay.
 	# A new exercise has its own conversation and hint attribution.
 	_current_lesson.clear()
@@ -319,9 +329,13 @@ func get_context() -> Dictionary:
 		entry["visible_items"] = _visible_items(str(entry["id"]))
 		if str(entry["id"]) == active_student:
 			visible = entry["visible_items"]
+	var cue := ""
+	if is_instance_valid(practice_guide) and practice_guide.has_method("course_cue"):
+		cue = practice_guide.course_cue()
 	return {
 		"active_student": active_student,
-		"practice_words": _practice_words.duplicate(),
+		"practice_words": _practice_words.duplicate() if cue.is_empty() else [],
+		"practice_goal": cue,
 		"items": world.describe_items(), "targets": world.describe_targets(), "students": actors,
 		"holding": world.held_by(active_student), "teacher_holding": world.held_by("teacher"),
 		"teacher_position": world.vector_json(player.global_position), "teacher_seated": player.seated,
@@ -412,8 +426,13 @@ func _receive_turn(data: Dictionary) -> void:
 			if active_student == actor and speaker != actor and input.to_lower().contains(speaker):
 				active_student = speaker
 			actor = speaker
+	if transcribed and data.get("incomplete", false):
+		_remember("recognition", "Слышна только часть фразы.", actor, "uncertain", "voice")
+		ui.notify("Слышна только часть фразы. Скажи её целиком ещё раз.", 5.0)
+		_respond(actor, str(data.get("speech", "Could you finish that?")), [], "cloud")
+		return
 	if transcribed:
-		_remember("teacher", input, actor, "with_hint" if _has_hint else "independent", "voice")
+		_remember("teacher", input, actor, _attempt_mode(), "voice")
 		_has_hint = false
 	var spoken := str(data.get("speech", "")).strip_edges()
 	var kind := str(request["kind"])
@@ -423,11 +442,24 @@ func _receive_turn(data: Dictionary) -> void:
 		_deliver(actor, spoken, kind)
 		return
 	var actions: Variant = data.get("actions", [])
-	if actions is Array and actions.is_empty() and spoken.ends_with("?"):
+	if actions is Array and actions.is_empty() and _needs_reference(input, spoken):
 		_clarifications[actor] = {"question": spoken, "request": input}
 	else:
 		_clarifications.erase(actor)
 	_respond(actor, spoken, actions, "cloud")
+
+
+func _needs_reference(request: String, reply: String) -> bool:
+	# A pupil may ask a normal follow-up. Only carry forward an unresolved
+	# instruction when the pupil asked which object, person or destination.
+	if not reply.ends_with("?"):
+		return false
+	var ask := reply.strip_edges().to_lower()
+	var prompt := RegEx.create_from_string("\\b(which|where|who|what colou?r|what box|what corner|do you mean)\\b")
+	if prompt.search(ask) == null:
+		return false
+	var intent := RegEx.create_from_string("\\b(get|bring|pick|take|move|put|place|carry|hand|give|pass|turn|look|point|show|set|open|close|go|walk|stand|sit|need|want|this|that|there|one)\\b")
+	return intent.search(request.to_lower()) != null
 
 
 func _test_text(text: String, context: Dictionary, actor: String) -> void:
