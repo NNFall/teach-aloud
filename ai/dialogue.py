@@ -25,6 +25,17 @@ ACTIONS = {
 MAX_ACTIONS = 4
 MAX_PHRASE_WORDS = 12
 MAX_PHRASE_CHARS = 100
+BOX_IDS = {"blue_box", "red_box"}
+ITEM_ACTIONS = {"take", "place", "give"}
+REFERENCE_END = r"(?=\s*,?\s*(?:[.!?;]|$|\b(?:and|then|please)\b))"
+BOX_MENTION = re.compile(r"\b(blue|red) (?:parts )?(?:box|one)\b")
+BOX_REQUEST = re.compile(
+    r"\b(?:take|pick up|grab|get|bring|put|place|give|carry|move) (?:me )?(?:(the|this|that|a) )?"
+    r"(?:(blue|red) (?:parts )?(?:box|one)\b|box\b)"
+)
+BOX_QUESTION = r"\bwhich (?:box|one)\b"
+CORNER_QUESTION = r"\bwhich corner\b"
+CORNER_REQUEST = re.compile(r"\b(?:in|into|at|to) (?:(the|this|that) )?corner" + REFERENCE_END)
 
 
 def object_schema(properties):
@@ -165,13 +176,139 @@ def allowed_actions(actions, context):
     return checked
 
 
+def reference_id(value):
+    return value.get("id") if isinstance(value, dict) else value
+
+
+def records_by_id(values):
+    return {identifier: value for value in (values if isinstance(values, list) else [])
+            if isinstance(identifier := reference_id(value), str)}
+
+
+def pending_reference(context, question):
+    pending = context.get("pending")
+    return pending if isinstance(pending, dict) and re.search(
+        question, str(pending.get("question", "")).casefold()) else None
+
+
+def previous_reference(context, actor, find, question):
+    pending = pending_reference(context, question)
+    if pending:
+        return find(str(pending.get("request", "")))
+    history = context.get("history")
+    for row in reversed(history[-4:] if isinstance(history, list) else []):
+        if isinstance(row, dict) and row.get("actor") in (None, "", actor):
+            references = find(str(row.get("text", "")))
+            if references:
+                return references
+    return set()
+
+
+def indicated_reference(context, ids, deictic):
+    for field in ("pointed", "selected") if deictic else ("pointed",):
+        reference = reference_id(context.get(field))
+        if isinstance(reference, str) and reference in ids:
+            return {reference}
+    return set()
+
+
+def box_mentions(text):
+    return {f"{color}_box" for color in BOX_MENTION.findall(text.casefold())}
+
+
+def box_clarification(actions, text, context, actor):
+    matches = list(BOX_REQUEST.finditer(text))
+    expected = {f"{match[2]}_box" for match in matches if match[2]}
+    if not matches and pending_reference(context, BOX_QUESTION):
+        answer = re.fullmatch(r"(?:the )?(blue|red)(?: (?:box|one))?[.!?]?", text)
+        if answer:
+            expected.add(f"{answer[1]}_box")
+
+    object_actions = [action for action in actions if action["verb"] in ITEM_ACTIONS]
+    chosen = {action["object"] for action in object_actions} & BOX_IDS
+    if len(expected) == 1 and object_actions:
+        references = re.findall(r"\b(?:box(?:es)?|(?:blue|red|other|this|that) one)\b", text)
+        if not expected <= chosen or (len(references) <= 1 and chosen != expected):
+            return "Which one?"
+    if expected or not chosen:
+        return ""
+
+    bare = any(match[1] != "a" and not match[2] and
+               re.match(REFERENCE_END, text[match.end():]) for match in matches)
+    deictic = any(match[1] in ("this", "that") for match in matches)
+    indicated = indicated_reference(context, BOX_IDS, deictic) if bare or deictic else set()
+    if indicated:
+        return "" if chosen <= indicated else "Which one?"
+    if not bare:
+        return ""
+    items = records_by_id(context.get("items"))
+    available = {box for box in BOX_IDS & items.keys()
+                 if not isinstance(items[box], dict) or items[box].get("holder") in (None, "", actor)}
+    held = {box for box in available if isinstance(items[box], dict) and items[box].get("holder") == actor}
+    if object_actions[0]["verb"] != "take":
+        student = records_by_id(context.get("students")).get(actor, {})
+        holding = student.get("holding") if isinstance(student, dict) else None
+        if isinstance(holding, str) and holding in BOX_IDS:
+            held.add(holding)
+    else:
+        held.clear()
+    expected = held or (previous_reference(context, actor, box_mentions, BOX_QUESTION) & BOX_IDS)
+    if (expected and not chosen <= expected) or (not expected and len(available) > 1):
+        return "Which one?"
+    return ""
+
+
+def corner_clarification(actions, text, context, actor):
+    corners = {target_id: target for target_id, target in records_by_id(context.get("targets")).items()
+               if target_id.startswith("corner_")}
+    destinations = {action["target"] for action in actions if action["verb"] in ("place", "move")}
+    chosen = {value for action in actions for value in (action["object"], action["target"])} & corners.keys()
+    if not chosen and not destinations:
+        return ""
+
+    def named_corners(message, for_destination=False):
+        prefix = r"\b(?:in|into|at|to) (?:the |this |that )?" if for_destination else r"\b"
+        named = set()
+        for target_id, target in corners.items():
+            aliases = [target_id.replace("_", " ")]
+            if isinstance(target, dict):
+                aliases.append(target.get("label"))
+                if isinstance(target.get("aliases"), list):
+                    aliases.extend(target["aliases"])
+            names = {alias.casefold().strip() for alias in aliases if isinstance(alias, str)} - {"", "corner"}
+            if any(re.search(prefix + re.escape(name) + r"\b", message.casefold()) for name in names):
+                named.add(target_id)
+        return named
+
+    if len(chosen) <= 1:
+        destination_verb = list(re.finditer(r"\b(?:put|place|set|move|go|walk|point|look)\b", text))
+        if destination_verb:
+            text = text[destination_verb[-1].end():]
+    expected = named_corners(text, for_destination=True)
+    if expected:
+        return "" if (chosen or destinations) <= expected else "Which corner?"
+    matches = list(CORNER_REQUEST.finditer(text))
+    if not matches:
+        return ""
+    expected = (indicated_reference(context, corners, any(match[1] in ("this", "that") for match in matches))
+                or previous_reference(context, actor, named_corners, CORNER_QUESTION))
+    if (expected and not (chosen or destinations) <= expected) or (not expected and len(corners) > 1):
+        return "Which corner?"
+    return ""
+
+
 def turn_result(data, transcript, context):
     actor = data.get("actor")
     if actor not in ACTORS:
         actor = actor_for_context(context)
     actions = allowed_actions(data.get("actions"), context)
     if actions:
-        speech = "Okay."
+        text = " ".join(transcript.casefold().split())
+        clarification = (box_clarification(actions, text, context, actor)
+                         or corner_clarification(actions, text, context, actor))
+        speech = clarification or "Okay."
+        if clarification:
+            actions = []
     elif data.get("actions"):
         speech = "Can you show me?"
     else:

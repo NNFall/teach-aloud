@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ai"))
 
-from dialogue import allowed_actions, one_phrase
+from dialogue import allowed_actions, one_phrase, turn_result
 from openai_client import APIError, pcm_to_wav
 from server import LessonServer
 
@@ -155,6 +155,18 @@ class TestService(unittest.TestCase):
         self.assertEqual(result["speech"], "Could you say that again?")
         self.assertEqual([call[0] for call in self.api.calls], ["realtime"])
 
+    def test_typed_and_realtime_turns_reject_an_ambiguous_box(self):
+        context = sample_context()
+        transcript = "Leo, take the box."
+        self.api.transcript = transcript
+        audio = encoded(pcm_to_wav(b"\x88\x10\x78\xef" * 5000))
+        for field in ({"text": transcript}, {"audio": audio}):
+            with self.subTest(field=next(iter(field))):
+                status, result = request(self.port, "/turn", {**field, "context": context})
+                self.assertEqual(status, 200)
+                self.assertEqual((result["speech"], result["actions"]), ("Which one?", []))
+                self.assertFalse(result["uncertain"])
+
     def test_cloud_audio_goes_to_realtime_instead_of_file_transcription(self):
         context = sample_context()
         audio = pcm_to_wav(b"\x88\x10\x78\xef" * 5000)
@@ -235,6 +247,107 @@ class TestService(unittest.TestCase):
         self.assertEqual(allowed_actions([valid_action, invalid_action], sample_context()), [])
         self.assertEqual(allowed_actions([valid_action], sample_context()), [valid_action])
         self.assertEqual(one_phrase("What is it? Can I see it?", "fallback"), "What is it?")
+
+
+def model_turn(text, actions, context):
+    return turn_result({"actor": "leo", "speech": "Okay.", "actions": actions}, text, context)
+
+
+class TestAmbiguityChecks(unittest.TestCase):
+    blue = {"verb": "take", "object": "blue_box", "target": ""}
+    red = {"verb": "take", "object": "red_box", "target": ""}
+    blue_to_desk = {"verb": "place", "object": "blue_box", "target": "teacher_desk"}
+    red_to_desk = {"verb": "place", "object": "red_box", "target": "teacher_desk"}
+
+    def assert_plan(self, text, actions, context):
+        result = model_turn(text, actions, context)
+        self.assertEqual((result["speech"], result["actions"]), ("Okay.", actions))
+
+    def assert_clarification(self, text, actions, context, question):
+        result = model_turn(text, actions, context)
+        self.assertEqual((result["speech"], result["actions"]), (question, []))
+
+    def test_named_box_preserves_correct_chain_and_rejects_wrong_one(self):
+        text = "Leo, take the blue box and put it on my desk."
+        context = sample_context()
+        self.assert_plan(text, [self.blue, self.blue_to_desk], context)
+        for actions in ([self.red, self.red_to_desk], [self.red, self.blue_to_desk]):
+            with self.subTest(actions=actions):
+                self.assert_clarification(text, actions, context, "Which one?")
+        context["items"].append({"id": "cube", "holder": ""})
+        self.assert_clarification("Take a blue box.", [{"verb": "take", "object": "cube", "target": ""}],
+                                  context, "Which one?")
+
+    def test_pointed_box_and_deictic_selected_box(self):
+        for field, text in (("pointed", "Take the box."), ("selected", "Take this box.")):
+            with self.subTest(field=field):
+                context = {**sample_context(), field: {"id": "blue_box"}}
+                self.assert_plan(text, [self.blue], context)
+                self.assert_clarification(text, [self.red], context, "Which one?")
+        context = {**sample_context(), "pointed": "blue_box"}
+        self.assert_clarification("Take that box from the shelf.", [self.red], context, "Which one?")
+        self.assert_plan("Take the box by the window.", [self.red], context)
+        self.assert_clarification("Take the box.", [self.red],
+                                  {**sample_context(), "selected": "blue_box"}, "Which one?")
+
+    def test_generic_box_uses_only_relevant_history(self):
+        context = sample_context()
+        context["history"] = [{"actor": "leo", "text": "Hi there."},
+                              {"actor": "mia", "text": "The red box has screws."}]
+        self.assert_clarification("Take the box and put it on my desk.",
+                                  [self.red, self.red_to_desk], context, "Which one?")
+        context["history"].append({"actor": "leo", "text": "The blue box is by the window."})
+        context["pending"] = {"question": "Can I see it?", "request": "Look over here."}
+        self.assert_plan("Take the box.", [self.blue], context)
+        self.assert_clarification("Take the box.", [self.red], context, "Which one?")
+        context["pending"] = {"question": "Which one?", "request": "Take the box."}
+        self.assert_plan("The red one.", [self.red], context)
+        self.assert_clarification("The red one.", [self.blue], context, "Which one?")
+
+    def test_item_availability_possession_and_specific_instructions(self):
+        context = sample_context()
+        for text in ("Take my box.", "Take Mia's box.", "Take the box by the window.",
+                     "Take the box, on the teacher's desk.", "Take a box."):
+            with self.subTest(text=text):
+                self.assert_plan(text, [self.red], context)
+        self.assert_plan("Take the blue box and then take the red box.", [self.blue, self.red], context)
+        context["items"][1]["holder"] = "teacher"
+        self.assert_plan("Take the box.", [self.blue], context)
+        context["items"][0]["holder"] = "leo"
+        self.assert_plan("Place the box, please.", [self.blue_to_desk], context)
+        self.assert_clarification("Place the box, please.", [self.red_to_desk], context, "Which one?")
+
+    def test_corner_needs_a_location_and_uses_pointing(self):
+        context = sample_context()
+        context["items"][0]["holder"] = "leo"
+        text = "Put it in this corner."
+        near = {"verb": "place", "object": "blue_box", "target": "corner_1"}
+        far = {"verb": "place", "object": "blue_box", "target": "corner_2"}
+        self.assert_clarification(text, [near], context, "Which corner?")
+        self.assert_clarification(text, [self.blue_to_desk], context, "Which corner?")
+        context["pointed"] = "corner_1"
+        self.assert_plan(text, [near], context)
+        self.assert_clarification(text, [far], context, "Which corner?")
+
+    def test_corner_qualifiers_and_recent_references_preserve_the_plan(self):
+        context = sample_context()
+        context["targets"][3] = {"id": "corner_1", "label": "front left corner",
+                                 "aliases": ["corner", "corner by the window"]}
+        context["targets"][4] = {"id": "corner_2", "label": "back right corner"}
+        near = {"verb": "place", "object": "blue_box", "target": "corner_1"}
+        far = {"verb": "place", "object": "blue_box", "target": "corner_2"}
+        self.assert_plan("Put it in the corner by the window.", [near], context)
+        self.assert_clarification("Put it in the corner by the window.", [far], context, "Which corner?")
+        self.assert_plan("Put it in my corner.", [far], context)
+        self.assert_plan("Take the blue box in the back right corner and put it in the front left corner.",
+                         [self.blue, near], context)
+        context["history"] = [{"actor": "leo", "text": "Let's use the front left corner."}]
+        self.assert_plan("Put it in this corner.", [near], context)
+
+    def test_model_clarification_passes_through(self):
+        result = turn_result({"actor": "leo", "speech": "Which box do you mean?", "actions": []},
+                             "Take the box.", sample_context())
+        self.assertEqual((result["speech"], result["actions"]), ("Which box do you mean?", []))
 
 
 if __name__ == "__main__":
