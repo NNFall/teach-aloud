@@ -82,7 +82,31 @@ func route_turn(course, lesson: String, number: int, text: String, mode: String)
 	var before_step: int = course.step
 	var before_attempts: int = course.profile.attempts
 	var row := teacher(text, mode, "voice" if number % 2 == 0 else "text")
-	if lesson == "delivery" and number == 1:
+	if lesson in ["air", "quiet"] and number == 0:
+		var opening := lesson == "air"
+		var object := "window" if opening else "door"
+		var verb := "open" if opening else "close"
+		var opposite := "close" if opening else "open"
+		var initial := {"id": object, "open": not opening}
+		var desired := {"id": object, "open": opening}
+		var action := {"verb": verb, "object": object, "target": ""}
+		check(not course.submit(teacher("Please don't %s the %s." % [verb, object]), initial), "negated %s request is not accepted" % verb)
+		check(not course.submit(teacher("I do not want you to %s the %s." % [verb, object]), initial), "indirect negation of %s is not accepted" % verb)
+		check(not course.submit(teacher("Please %s the %s." % [opposite, object]), initial), "opposite request cannot complete %s" % lesson)
+		check(not course.scene_action_result("leo", action, true, desired), "action without an accepted request does not complete %s" % lesson)
+		check(not course.submit(row, desired) and course.step == before_step, "already satisfied state requires preparing %s first" % object)
+		check(not course.submit(row) and course.step == before_step, "missing scene state cannot complete %s" % lesson)
+		check(not course.submit(row, initial) and course.step == before_step, "%s waits for the physical result" % lesson)
+		check(not course.scene_action_result("max", action, true, desired), "a different pupil cannot complete %s" % lesson)
+		check(not course.scene_action_result("leo", {"verb": verb, "object": "blue_box"}, true, desired), "wrong object cannot complete %s" % lesson)
+		check(not course.scene_action_result("leo", {"verb": opposite, "object": object}, true, desired), "opposite action cannot complete %s" % lesson)
+		check(not course.scene_action_result("leo", action, false, desired), "failed action cannot complete %s" % lesson)
+		check(not course._spoken and not course.submit(row, initial), "a failed action requires a fresh request")
+		check(not course.scene_action_result("leo", action, true, initial), "actual scene state is checked for %s" % lesson)
+		check(not course._spoken and not course.submit(row, initial), "a wrong final state requires a fresh request")
+		check(course.step == before_step and course.profile.attempts == before_attempts, "incorrect actions do not advance or count %s" % lesson)
+		check(course.scene_action_result("leo", action, true, desired), "the correct pupil changes the actual state in %s" % lesson)
+	elif lesson == "delivery" and number == 1:
 		check(not course.submit(row) and course.step == before_step, "delivery waits for the physical result")
 		var placement := {"verb": "place", "object": "blue_box", "target": "teacher_desk"}
 		check(not course.delivery("mia", placement, true, true), "delivery rejects a different pupil")
@@ -176,6 +200,43 @@ func test_route() -> void:
 	check(course.start_lesson(1), "a completed level can be replayed")
 	course.note_hint()
 	check(course.submit(teacher("Window")) and course.profile.completed.get("window") == "independent", "a later hint does not downgrade an independent result")
+
+
+func test_scene_clarification() -> void:
+	var course = new_course("scene-clarification")
+	for index in range(3):
+		course.profile.completed[course.LESSONS[index].id] = "independent"
+	check(course.start_lesson(3), "clarification fixture starts the window lesson")
+	var before := {"id": "window", "open": false}
+	var after := {"id": "window", "open": true}
+	var action := {"verb": "open", "object": "window", "target": ""}
+	check(not course.submit(teacher("Please open it.", "with_hint"), before) and not course._spoken,
+		"an unnamed object waits for clarification")
+	course.note_scene_clarification("max", "Which one?")
+	check(not course._pending_scene_request.get("asked", false), "a different pupil cannot clarify the pending request")
+	course.note_scene_clarification("leo", "Which one?")
+	check(not course.submit(teacher("The window."), before) and course._spoken,
+		"the same pupil's clarification joins the action and object without advancing yet")
+	check(course.scene_action_result("leo", action, true, after) and course.finished(),
+		"the clarified request still requires the correct physical action")
+	check(course.profile.completed.get("air") == "with_hint", "clarification preserves help used in the original request")
+	check(course.start_lesson(3), "window lesson can be replayed for a different clarification")
+	check(not course.submit(teacher("Please open it."), before), "a new partial request is pending")
+	course.note_scene_clarification("leo", "I don't know.")
+	check(not course.submit(teacher("The window."), before) and not course._spoken,
+		"an unrelated response does not invent a clarification")
+	check(not course.scene_action_result("leo", action, true, after), "an unrelated response cannot credit an action")
+	var quiet = new_course("door-clarification")
+	for index in range(7):
+		quiet.profile.completed[quiet.LESSONS[index].id] = "independent"
+	check(quiet.start_lesson(7), "clarification fixture starts the door lesson")
+	var open_door := {"id": "door", "open": true}
+	var closed_door := {"id": "door", "open": false}
+	check(not quiet.submit(teacher("Please close it."), open_door), "an unnamed door waits for clarification")
+	quiet.note_scene_clarification("leo", "Which one?")
+	check(not quiet.submit(teacher("The door."), open_door) and quiet._spoken, "door clarification retains the original request")
+	check(quiet.scene_action_result("leo", {"verb": "close", "object": "door", "target": ""}, true, closed_door) and quiet.step == 1,
+		"the clarified door request advances only after the actual close result")
 
 
 func test_review() -> void:
@@ -353,6 +414,7 @@ func _run() -> void:
 		quit(1)
 		return
 	test_route()
+	test_scene_clarification()
 	test_review()
 	test_persistence()
 	cleanup()

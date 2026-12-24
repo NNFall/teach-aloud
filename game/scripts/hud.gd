@@ -111,11 +111,7 @@ var _speech_visible: bool = false
 var _repeat_actor: String = ""
 var _text_actor: String = ""
 var _repeat_available: bool = false
-var _hints_generation: int = 0
-var _shortcut_window_active: bool = false
-var _force_shortcuts: bool = false
 var _has_context: bool = false
-var _restore_hints_after_help: bool = false
 var _show_names_until: int = 0
 
 
@@ -140,8 +136,8 @@ func setup() -> void:
 	_build_menu()
 	_refresh_status()
 	set_slide(false, 0, 0, "")
+	_update_bottom_hint()
 	_show_names_until = Time.get_ticks_msec() + 4000
-	_start_hints_period()
 
 
 func _fill(control: Control) -> void:
@@ -248,11 +244,11 @@ func _build_top_bar() -> void:
 	_slide_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_slide_label.visible = false
 	row.add_child(_slide_label)
-	_mic_button = _button("     Говорить · Пробел", true)
+	_mic_button = _button("     Говорить", true)
 	_mic_button.custom_minimum_size = Vector2(190, 38)
 	_mic_button.alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_mic_button.focus_mode = Control.FOCUS_NONE
-	_mic_button.tooltip_text = "Удерживай Пробел или освободи курсор клавишей C и удерживай кнопку."
+	_mic_button.tooltip_text = "Удерживай Пробел или кнопку микрофона, пока говоришь. Отпусти, когда закончишь. C — освободить курсор."
 	row.add_child(_mic_button)
 	var icon = MicrophoneGlyph.new()
 	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -508,12 +504,10 @@ func _build_bottom_bar() -> void:
 	hints.add_theme_constant_override("separation", 16)
 	hint_panel.add_child(hints)
 	hints.add_child(_key_hint("WASD", "ходить"))
-	hints.add_child(_key_hint("E", "взаимодействовать"))
-	hints.add_child(_key_hint("Enter", "написать"))
-	hints.add_child(_key_hint("Пробел", "удерживай и говори"))
 	hints.add_child(_key_hint("M", "карта"))
-	hints.add_child(_key_hint("H", "подсказка"))
-	hints.add_child(_key_hint("Esc", "меню"))
+	hints.add_child(_key_hint("Enter", "текст"))
+	hints.add_child(_key_hint("Пробел", "удерживать и говорить"))
+	hints.add_child(_key_hint("Esc", "пауза"))
 
 
 func _build_toast() -> void:
@@ -979,8 +973,6 @@ func _show_history_words() -> void:
 
 
 func _show_page(name: String) -> void:
-	if name == "controls":
-		_restore_hints_after_help = true
 	if not _pages.has(name):
 		return
 	_current_page = name
@@ -1078,7 +1070,7 @@ func _refresh_status() -> void:
 	if not is_instance_valid(_status_label):
 		return
 	if _recording:
-		_status_label.text = "Идёт запись"
+		_status_label.text = "Слушаю"
 	elif _speaking:
 		_status_label.text = "Повтор записи" if _replaying else "Ученик говорит"
 	elif _thinking:
@@ -1103,8 +1095,8 @@ func _refresh_status() -> void:
 		_connection_label.text = "Голос готов"
 		_status_dot.tint = Color(0.10, 0.47, 0.34, 1.0)
 	elif _voice_state == "waiting":
-		_connection_label.text = "Можно говорить"
-		_status_dot.tint = Color(0.11, 0.46, 0.40, 1.0)
+		_connection_label.text = "Проверяю голос…"
+		_status_dot.tint = AMBER
 	elif _voice_state == "no_connection":
 		_connection_label.text = "Нет связи"
 		_status_dot.tint = Color(0.66, 0.23, 0.16, 1.0)
@@ -1115,11 +1107,9 @@ func _refresh_status() -> void:
 		can_try = false
 	_status_dot.queue_redraw()
 	if _recording:
-		_mic_button.text = "     Запись · отпусти"
-	elif not can_try:
-		_mic_button.text = "     Говорить · Пробел"
+		_mic_button.text = "     Отпусти, когда закончишь"
 	else:
-		_mic_button.text = "     Говорить · Пробел"
+		_mic_button.text = "     Говорить"
 	var mic_color = Color(0.66, 0.23, 0.16, 1.0) if _recording else (Color(0.09, 0.37, 0.29, 1.0) if can_try else Color(0.38, 0.44, 0.39, 1.0))
 	var mic_hover = Color(0.73, 0.28, 0.19, 1.0) if _recording else (Color(0.12, 0.43, 0.34, 1.0) if can_try else Color(0.44, 0.50, 0.45, 1.0))
 	_mic_button.add_theme_stylebox_override("normal", _style(mic_color, 8, mic_color, 1, 10))
@@ -1154,15 +1144,14 @@ func set_menu(open: bool) -> void:
 		if _editing:
 			close_text()
 		_show_page("pause")
-	elif _restore_hints_after_help:
-		_restore_hints_after_help = false
-		_start_hints_period(true)
+	_update_bottom_hint()
 	_refresh_listening()
 
 
 func set_course_visible(value: bool) -> void:
 	_course_open = value
 	_root.visible = not value
+	_update_bottom_hint()
 	_refresh_listening()
 
 
@@ -1184,6 +1173,7 @@ func begin_text() -> void:
 	_editing = true
 	_crosshair.visible = false
 	_text_panel.visible = true
+	_update_bottom_hint()
 	_refresh_listening()
 	_text_input.clear()
 	_text_input.grab_focus()
@@ -1196,6 +1186,7 @@ func close_text() -> void:
 	_crosshair.visible = not _menu_open
 	_text_input.release_focus()
 	_text_panel.visible = false
+	_update_bottom_hint()
 	_refresh_listening()
 	option.emit("editing", false)
 
@@ -1213,28 +1204,12 @@ func _on_text_submitted(text: String) -> void:
 		submitted.emit(clean)
 
 
-func _start_hints_period(force: bool = false) -> void:
-	_hints_generation += 1
-	_shortcut_window_active = true
-	_force_shortcuts = force
-	_update_bottom_hint()
-	_hide_hints_after(_hints_generation)
-
-
-func _hide_hints_after(generation: int) -> void:
-	await get_tree().create_timer(12.0, true).timeout
-	if is_inside_tree() and generation == _hints_generation:
-		_shortcut_window_active = false
-		_force_shortcuts = false
-		_update_bottom_hint()
-
-
 func _update_bottom_hint() -> void:
 	if not is_instance_valid(_prompt_center) or not is_instance_valid(_hints_center):
 		return
-	var show_shortcuts = _shortcut_window_active and (_force_shortcuts or not _has_context)
-	_hints_center.visible = show_shortcuts
-	_prompt_center.visible = not show_shortcuts
+	var in_classroom := not _menu_open and not _editing and not _course_open
+	_hints_center.visible = in_classroom
+	_prompt_center.visible = in_classroom and _has_context
 
 
 func set_prompt(text: String) -> void:

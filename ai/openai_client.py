@@ -1,11 +1,14 @@
 import base64
 import binascii
+from contextlib import contextmanager
 import http.client
 import io
 import json
 import logging
 import os
 import re
+import socket
+from threading import Lock
 import time
 import wave
 
@@ -24,6 +27,8 @@ UPSTREAM_TIMEOUT = 24
 MAX_UPSTREAM_BYTES = 1_000_000
 TTS_SAMPLE_RATE = 24000
 MAX_TTS_PCM_BYTES = 12 * TTS_SAMPLE_RATE * 2
+SPEECH_SETUP_SECONDS = 6
+SPEECH_TIMEOUT = 17
 
 
 class APIError(Exception):
@@ -56,6 +61,132 @@ def pcm_to_wav(pcm):
 
 def spoken_words(text):
     return re.findall(r"[^\W_]+", text.casefold().replace("’", "'").replace("'", ""))
+
+
+def _close_socket(stream):
+    raw_socket = getattr(stream, "socket", None)
+    if raw_socket is not None:
+        # Wake an active read before closing the socket's buffered reader.
+        try:
+            raw_socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+class _LiveConnection:
+    """Own the socket for a live operation, including cancellation during I/O."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._closed = False
+        self._stream = None
+
+    def get(self):
+        with self._lock:
+            if self._closed:
+                raise APIError("The live session is closed.")
+            return self._stream
+
+    def open(self, connect):
+        self.get()
+        stream = connect()
+        with self._lock:
+            if not self._closed:
+                self._stream = stream
+                return stream
+        _close_socket(stream)
+        raise APIError("The live session is closed.")
+
+    def _disconnect(self, closing):
+        with self._lock:
+            if closing:
+                self._closed = True
+            stream, self._stream = self._stream, None
+        if stream is not None:
+            _close_socket(stream)
+
+    def disconnect(self):
+        self._disconnect(False)
+
+    def close(self):
+        self._disconnect(True)
+
+
+@contextmanager
+def _speech_errors():
+    try:
+        yield
+    except RealtimeError as error:
+        message = status_message("speech", error.status) if error.status else str(error)
+        raise APIError(message, blocked=error.status in (401, 403, 429),
+                       retryable=not error.status or error.status in (408, 500, 502, 503, 504)) from None
+    except TimeoutError:
+        raise APIError("OpenAI speech timed out.", retryable=True) from None
+    except (OSError, EOFError):
+        raise APIError("Could not receive OpenAI speech.", retryable=True) from None
+    except (UnicodeError, ValueError, KeyError):
+        raise APIError("Could not decode OpenAI speech.") from None
+
+
+class _PreparedSpeech:
+    def __init__(self, client, key):
+        self._client = client
+        self._key = key
+        self._connection = _LiveConnection()
+        self._setup_error = None
+        self._used = False
+        started = time.monotonic()
+        try:
+            with _speech_errors():
+                self._connect(SPEECH_SETUP_SECONDS)
+        except APIError as error:
+            if not error.retryable:
+                self.close()
+                raise
+            self._setup_error = error.with_traceback(None)
+        finally:
+            LOG.info("stage=live_speech setup_ms=%d", round((time.monotonic() - started) * 1000))
+
+    def _connect(self, timeout):
+        return self._connection.open(lambda: RealtimeSocket(self._key, self._client.speech_model, timeout))
+
+    def speak(self, text, actor, speed, on_audio=None):
+        if self._used:
+            raise APIError("The live speech session was already used.")
+        self._connection.get()
+        self._used = True
+
+        def attempt(emit):
+            with _speech_errors():
+                try:
+                    stream = self._connection.get()
+                    error, self._setup_error = self._setup_error, None
+                    if error is not None:
+                        raise error
+                    if stream is None:
+                        stream = self._connect(SPEECH_TIMEOUT)
+                    else:
+                        # The peer waited idly while the teacher was recording.
+                        stream.deadline = time.monotonic() + SPEECH_TIMEOUT
+                    result = self._client._speak_in_session(stream, text, actor, speed, emit)
+                    self._connection.get()
+                    self._client.successes += 1
+                    return result
+                finally:
+                    self._connection.disconnect()
+
+        try:
+            return self._client._speak_with_retry(attempt, on_audio)
+        finally:
+            self.close()
+
+    def close(self):
+        self._connection.close()
+        self._setup_error = None
 
 
 class OpenAIClient:
@@ -166,22 +297,39 @@ class OpenAIClient:
         self.successes += 1
         return result
 
+    def begin_live_voice(self):
+        try:
+            from realtime_voice import LiveVoice
+        except ImportError:
+            raise APIError("The OpenAI Realtime dialogue module is unavailable.") from None
+        return LiveVoice(self._checked_key(), self.voice_model, UPSTREAM_TIMEOUT,
+                         on_success=self._record_live_voice)
+
+    def _record_live_voice(self):
+        self.successes += 1
+
+    def prepare_live_speech(self):
+        return _PreparedSpeech(self, self._checked_key())
+
     def speak(self, text, actor, speed, on_audio=None):
         key = self._checked_key()
+        return self._speak_with_retry(
+            lambda emit: self._speak_once(key, text, actor, speed, emit), on_audio)
+
+    def _speak_with_retry(self, speak_once, on_audio):
         started = time.monotonic()
         sent = False
 
         def emit(delta):
             nonlocal sent
             if not sent:
-                LOG.info("stage=speech first_audio_ms=%d voice=%s speed=%.2f",
-                         (time.monotonic() - started) * 1000, VOICES[actor], speed)
+                LOG.info("stage=speech first_audio_ms=%d", round((time.monotonic() - started) * 1000))
                 sent = True
             on_audio(delta)
 
         for attempt in (1, 2):
             try:
-                return self._speak_once(key, text, actor, speed, emit if on_audio else None)
+                return speak_once(emit if on_audio else None)
             except APIError as error:
                 # Never repeat a partial utterance, or retry a credentials/region refusal.
                 if sent or attempt == 2 or not error.retryable:
@@ -190,21 +338,11 @@ class OpenAIClient:
                 time.sleep(0.2)
 
     def _speak_once(self, key, text, actor, speed, on_audio):
-        try:
-            with RealtimeSocket(key, self.speech_model, 17) as stream:
+        with _speech_errors():
+            with RealtimeSocket(key, self.speech_model, SPEECH_TIMEOUT) as stream:
                 result = self._speak_in_session(stream, text, actor, speed, on_audio)
                 self.successes += 1
                 return result
-        except RealtimeError as error:
-            message = status_message("speech", error.status) if error.status else str(error)
-            raise APIError(message, blocked=error.status in (401, 403, 429),
-                           retryable=not error.status or error.status in (408, 500, 502, 503, 504)) from None
-        except TimeoutError:
-            raise APIError("OpenAI speech timed out.", retryable=True) from None
-        except OSError:
-            raise APIError("Could not receive OpenAI speech.", retryable=True) from None
-        except (UnicodeError, ValueError, KeyError):
-            raise APIError("Could not decode OpenAI speech.") from None
 
     def _speak_in_session(self, stream, text, actor, speed, on_audio=None):
         stream.send({
@@ -214,7 +352,8 @@ class OpenAIClient:
                 "instructions": TTS_INSTRUCTIONS,
                 "output_modalities": ["audio"],
                 "max_output_tokens": 256,
-                "audio": {"output": {"format": {"type": "audio/pcm", "rate": TTS_SAMPLE_RATE},
+                "audio": {"input": {"turn_detection": None},
+                          "output": {"format": {"type": "audio/pcm", "rate": TTS_SAMPLE_RATE},
                                      "voice": VOICES[actor], "speed": speed}},
             },
         })

@@ -1,0 +1,2 @@
+# Optional fast push-to-talk transport. Existing HTTP routes run without this.
+websockets==16.0

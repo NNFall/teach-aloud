@@ -13,13 +13,14 @@ import threading
 import time
 import wave
 
+import live_channel
 from coach import CoachInputError, coach_response
 from line_feedback import LineFeedbackInputError, line_feedback
 from dialogue import (ACTORS, QUESTION_INSTRUCTIONS, QUESTION_SCHEMA, SLIDE_INSTRUCTIONS,
                       REPLY_INSTRUCTIONS, REPLY_SCHEMA, SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA,
                       actor_for_context, allowed_actions, current_pending, dialogue_repair_reason,
                       incomplete_utterance, model_context, one_phrase, safe_dialogue_fallback,
-                      turn_result, unrecognized_result)
+                      repeat_question, turn_result, unrecognized_result)
 from openai_client import APIError, OpenAIClient
 
 
@@ -100,6 +101,8 @@ class Lesson:
         if incomplete_utterance(transcript):
             return response
         reason = dialogue_repair_reason(data, response, context)
+        if question := repeat_question(response, context, reason):
+            return {**response, "speech": question, "actions": [], "repeat_previous": True}
         if reason:
             return self._repair_reply(response, context, image, reason, started)
         # A proposed plan can have a malformed ID even when the utterance was
@@ -144,6 +147,13 @@ If you cannot identify a reference, ask a clarifying question with no actions.
         repaired = turn_result(reply, transcript, context)
         return fallback if dialogue_repair_reason(reply, repaired, context) else repaired
 
+    def voice_result(self, raw, context, image, started):
+        data, transcript, uncertain = raw
+        checked = {**context, "pending": current_pending(context)}
+        if uncertain or not transcript or len(transcript) > MAX_INPUT_CHARS:
+            return unrecognized_result(transcript[:MAX_INPUT_CHARS], context)
+        return self._check_turn(data, transcript, checked, image, started)
+
     def turn(self, body):
         started = time.monotonic()
         context = body.get("context")
@@ -167,10 +177,7 @@ If you cannot identify a reference, ask a clarifying question with no actions.
                 raise RequestError("Enter a phrase or provide a game event.")
         else:
             wav_bytes = read_audio(body["audio"])
-            data, transcript, uncertain = self.api.voice_turn(wav_bytes, context, image)
-            if uncertain or not transcript or len(transcript) > MAX_INPUT_CHARS:
-                return unrecognized_result(transcript[:MAX_INPUT_CHARS], context)
-            return self._check_turn(data, transcript, checked_context, image, started)
+            return self.voice_result(self.api.voice_turn(wav_bytes, context, image), context, image, started)
         model_input = json.dumps({"teacher_text": transcript, "scene": model_context(context)}, ensure_ascii=False)
         if context.get("request_kind") == "student_question":
             # Q is a UI operation, not a teacher sentence that can be answered "Okay".
@@ -195,7 +202,7 @@ If you cannot identify a reference, ask a clarifying question with no actions.
         except (CoachInputError, LineFeedbackInputError) as error:
             raise RequestError("Invalid lesson or coaching context.") from error
 
-    def speak(self, body, on_audio=None):
+    def speak(self, body, on_audio=None, prepared=None):
         text, actor, speed = body.get("text"), body.get("actor"), body.get("speed", 1.0)
         phrase = one_phrase(text, "")
         if not phrase or phrase != " ".join(text.split()):
@@ -205,7 +212,7 @@ If you cannot identify a reference, ask a clarifying question with no actions.
         if type(speed) not in (int, float) or not math.isfinite(speed) or not 0.25 <= speed <= 1.5:
             raise RequestError("Speed must be between 0.25 and 1.5.")
         if on_audio is not None:
-            self.api.speak(phrase, actor, speed, on_audio=on_audio)
+            (prepared or self.api).speak(phrase, actor, speed, on_audio=on_audio)
             return {"ok": True}
         audio = self.api.speak(phrase, actor, speed)
         return {"ok": True, "audio": base64.b64encode(audio).decode("ascii")}
@@ -243,6 +250,7 @@ class LessonServer(http.server.ThreadingHTTPServer):
             "/slide": self.lesson.slide,
             "/coach": self.lesson.coach,
         }
+        self.live_slots = threading.BoundedSemaphore(4)
         self.cloud_slot = threading.Lock()
         self.coach_slot = threading.Lock()
         self.feedback_slot = threading.Lock()
@@ -251,6 +259,7 @@ class LessonServer(http.server.ThreadingHTTPServer):
     def health(self):
         return {"ok": True, "has_key": self.api.has_key, "mode": "cloud",
                 "cloud_status": self.cloud_status, "source": "cloud",
+                "live_voice": live_channel.available(self.api) and not self.blocked,
                 "speech_stream": True, "coach": True, "line_feedback": True,
                 "blocked": self.blocked, "error": self.cloud_error}
 
@@ -356,6 +365,8 @@ class LessonHandler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/health":
             self._reply(200, self.server.health())
+        elif self.path == "/live":
+            live_channel.serve(self, RequestError)
         else:
             self._error(404, "Unknown endpoint.")
 

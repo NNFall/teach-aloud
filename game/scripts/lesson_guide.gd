@@ -8,6 +8,7 @@ const MUTED := Color(0.31, 0.39, 0.35)
 const GREEN := Color(0.14, 0.40, 0.30)
 const LINE := Color(0.83, 0.86, 0.78)
 const SPEAK := "Пробел — держать и говорить.\nEnter — написать."
+const COURSE_LEXICON = preload("res://scripts/course_lexicon.gd")
 
 const STEPS := [
 	["Поздоровайся", "Скажи пару слов по-английски всему классу.", SPEAK],
@@ -65,6 +66,7 @@ var _recent_turns: Array[Dictionary] = []
 var _awaiting_last_reply := false
 var _word_offset := 0
 var _words: Array[String] = []
+var _exposed_words: Array[String] = []
 var _words_used: Dictionary = {}
 var _word_separators := RegEx.new()
 var _card: PanelContainer
@@ -104,6 +106,17 @@ func mark_course_hint() -> void:
 
 func has_course_hint() -> bool:
 	return course.active() and course.used_hint
+
+
+func exposed_practice_word(text: String) -> bool:
+	# In free practice V discloses the selected words for the whole scene. A
+	# collapsed card cannot undo that exposure; course hints are tracked there.
+	if course.active() or _exposed_words.is_empty():
+		return false
+	for word in _exposed_words:
+		if COURSE_LEXICON.matches(text, word):
+			return true
+	return false
 
 
 func course_cue() -> String:
@@ -195,7 +208,11 @@ func _render_course() -> void:
 		if course.revealed:
 			_word_report.text = "С подсказкой · " + _words[0]
 			_word_report.show()
-		if task.get("delivery", false) and _box_on_teacher_desk():
+		var scene_action: Dictionary = task.get("scene_action", {})
+		var scene_state := _course_scene_state(scene_action)
+		if not scene_action.is_empty() and not course._spoken and scene_state.has("open") and bool(scene_state.open) == bool(scene_action.open):
+			tip = "Окно уже открыто. Подойди и нажми E, чтобы закрыть его, затем попроси ученика открыть." if scene_action.object == "window" else "Дверь уже закрыта. Подойди и нажми E, чтобы открыть её, затем попроси ученика закрыть."
+		elif task.get("delivery", false) and _box_on_teacher_desk():
 			tip = "Коробка уже на столе. На E перенеси её на парту перед поручением."
 		elif not course.message.is_empty():
 			tip = course.message
@@ -274,6 +291,7 @@ func _reset_practice() -> void:
 	_recent_turns.clear()
 	_awaiting_last_reply = false
 	_words.clear()
+	_exposed_words.clear()
 	_words_used.clear()
 	_game.session.begin_practice()
 
@@ -302,6 +320,9 @@ func pick_words() -> void:
 		return
 	_word_offset += 1
 	_words.assign(picked)
+	for word: String in _words:
+		if word not in _exposed_words:
+			_exposed_words.append(word)
 	_words_used.clear()
 	_game.session.set_practice_words(_words)
 	_reveal_card()
@@ -340,7 +361,14 @@ func _process(delta: float) -> void:
 	if _game == null:
 		return
 	visible = not (get_tree().paused or _game.ui.is_menu() or _game.ui.is_editing() or _game._import_dialog)
-	if course.active() or _lesson_index != 0:
+	if course.active():
+		if not course.finished() and not course.target().get("scene_action", {}).is_empty():
+			_box_poll -= delta
+			if _box_poll <= 0.0:
+				_box_poll = 0.2
+				_render_course()
+		return
+	if _lesson_index != 0:
 		return
 	match _step:
 		Step.PRESENT:
@@ -376,7 +404,9 @@ func _turn_recorded(row: Dictionary) -> void:
 		_awaiting_last_reply = false
 	if course.active():
 		if accepted_teacher and not finished:
-			_course_change(course.submit(row))
+			_course_change(course.submit(row, _course_scene_state(course.target().get("scene_action", {}))))
+		elif role == "student" and not finished:
+			course.note_scene_clarification(actor, text)
 		return
 	if _lesson_index != 0:
 		if accepted_teacher and not finished:
@@ -416,6 +446,23 @@ func _pupil_action_finished(actor: String, action: Dictionary, success: bool) ->
 	if course.active():
 		if course.target().get("delivery", false):
 			_course_change(course.delivery(actor, action, success, _box_on_teacher_desk()))
+		elif not course.target().get("scene_action", {}).is_empty():
+			var required: Dictionary = course.target().scene_action
+			var run_id := _practice_id
+			var task_index: int = course.index
+			var task_step: int = course.step
+			if success and course._spoken and actor == course._recorded_actor and action.get("verb") == required.verb and action.get("object") == required.object:
+				# World state changes when the tween starts. Wait until the visible
+				# opening/closing finishes before moving to the next exercise.
+				var motion: Tween = _game.world.get("_window_motion" if required.object == "window" else "_door_motion")
+				if motion != null and motion.is_valid() and motion.is_running():
+					await motion.finished
+				else:
+					# set_open returns success even if somebody already reached the
+					# desired state. That no-op is not a pupil's physical action.
+					success = false
+			if _practice_id == run_id and course.active() and not course.finished() and course.index == task_index and course.step == task_step:
+				_course_change(course.scene_action_result(actor, action, success, _course_scene_state(required)))
 		return
 	if _lesson_index != 0 or _step != Step.BOX or not success or not _game.students.actors.has(actor):
 		return
@@ -450,6 +497,15 @@ func _box_on_teacher_desk() -> bool:
 		if item["id"] == "blue_box":
 			return item["holder"] == "" and item["surface"] == "teacher_desk"
 	return false
+
+
+func _course_scene_state(required_action: Dictionary) -> Dictionary:
+	if required_action.is_empty():
+		return {}
+	for target: Dictionary in _game.world.describe_targets():
+		if target.get("id") == required_action.get("object") and target.has("open"):
+			return {"id": target.id, "open": bool(target.open)}
+	return {}
 
 
 func _build() -> void:

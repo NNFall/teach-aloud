@@ -119,6 +119,7 @@ func _ready() -> void:
 	if not _test_mode:
 		_restore_audio_devices()
 		voice.audio_devices_changed.connect(_audio_devices_changed)
+		voice.set_service_enabled(bool(_options["ai"]))
 		voice.setup()
 		_refresh_audio_devices()
 	_sync_mouse()
@@ -375,6 +376,8 @@ func _option(key: String, value: Variant) -> void:
 		_: _options[key] = bool(value)
 	if player != null:
 		player.sensitivity = float(_options["sensitivity"])
+	if key == "ai" and voice != null and not _test_mode:
+		voice.set_service_enabled(bool(_options[key]))
 	if session != null and not bool(_options[key]):
 		if key == "ai":
 			session.cancel_service_requests()

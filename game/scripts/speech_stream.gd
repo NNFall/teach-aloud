@@ -59,7 +59,7 @@ func request(url: String, headers: PackedStringArray, body: Dictionary, timeout:
 	_headers.append("Accept: application/x-ndjson")
 	_headers.append("Accept-Encoding: identity")
 	_payload = JSON.stringify(body)
-	_deadline = Time.get_ticks_msec() + int(timeout * 1000.0)
+	begin_events(timeout)
 	_http = HTTPClient.new()
 	_http.read_chunk_size = 65536
 	if _http.connect_to_host(endpoint.host, endpoint.port, TLSOptions.client() if endpoint.tls else null) != OK:
@@ -67,10 +67,12 @@ func request(url: String, headers: PackedStringArray, body: Dictionary, timeout:
 
 
 func poll() -> void:
-	if _http == null:
+	if finished or _deadline == 0:
 		return
 	if Time.get_ticks_msec() >= _deadline:
 		_fail(HTTPRequest.RESULT_TIMEOUT)
+		return
+	if _http == null:
 		return
 
 	var poll_error: int = _http.poll()
@@ -128,6 +130,15 @@ func _finish_body() -> void:
 	_fail(HTTPRequest.RESULT_REQUEST_FAILED if response_code == 200 else HTTPRequest.RESULT_SUCCESS)
 
 
+func begin_events(timeout: float) -> void:
+	_deadline = Time.get_ticks_msec() + int(timeout * 1000.0)
+
+
+func accept_event(data: Dictionary) -> void:
+	if not finished:
+		_consume_event(data)
+
+
 func _consume(chunk: PackedByteArray) -> void:
 	_bytes_received += chunk.size()
 	if _bytes_received > BODY_LIMIT:
@@ -177,6 +188,9 @@ func _consume_event(data: Variant) -> void:
 			if chunk.is_empty():
 				_fail(HTTPRequest.RESULT_REQUEST_FAILED)
 				return
+			if pcm.size() + chunk.size() > BODY_LIMIT:
+				_fail(HTTPRequest.RESULT_BODY_SIZE_LIMIT_EXCEEDED)
+				return
 			pcm.append_array(chunk)
 			if not _has_signal:
 				_has_signal = chunk.count(0) < chunk.size()
@@ -189,6 +203,8 @@ func _consume_event(data: Variant) -> void:
 			close()
 		"error":
 			error_data = data
+			if _http == null:
+				response_code = str(data.get("code", data.get("status", 0))).to_int()
 			_fail()
 		_:
 			_fail(HTTPRequest.RESULT_REQUEST_FAILED)

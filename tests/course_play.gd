@@ -35,6 +35,8 @@ func _run() -> void:
 		"test scene starts with an empty in-memory profile, without the service")
 	await _play_first_two_lessons()
 	await _practice_d24()
+	await _revealed_free_words()
+	await _scene_action_lessons()
 	await _deliver_box()
 	print("TOTAL ", checks, " FAIL ", failures)
 	game._shutdown_voice()
@@ -59,6 +61,7 @@ func _play_first_two_lessons() -> void:
 		"M and Enter start only the first lesson and restore classroom controls")
 	_check(guide.practice_context().hidden_words and not _visible_text(guide).to_lower().contains("hello"),
 		"active lesson keeps the answer out of the visible guide")
+	_check(not guide.exposed_practice_word("Hello"), "free-practice exposure does not replace course hint tracking")
 	var opening_context: Dictionary = game.session.get_context()
 	_check(opening_context.practice_words.is_empty() and opening_context.practice_goal == guide._body.text,
 		"student context supplies the Russian instruction without the English target")
@@ -125,6 +128,144 @@ func _practice_d24() -> void:
 		"D24 answer records independent recall and rotates its scenario without advancing the route")
 	await _press(KEY_L)
 	_check(not course.active() and not course_map.visible and guide.visible, "L exits D24 to free classroom practice")
+
+
+func _revealed_free_words() -> void:
+	_check(not guide.exposed_practice_word("Any questions?"), "unrevealed words do not count as exposed")
+	await _press(KEY_V)
+	_check(guide.exposed_practice_word("Any questions?") and guide.exposed_practice_word("TODAY!"),
+		"V exposure recognizes the shown words and their common forms")
+	_check(not guide.exposed_practice_word("Good morning."), "a phrase without the shown words is not attributed to V")
+	await _type("Questions?")
+	_check(game.session.lesson_attempts().back().get("mode") == "with_hint", "using a word shown by V is recorded as assisted")
+	await _press(KEY_G)
+	_check(guide.exposed_practice_word("Any questions?"), "collapsing the guide does not undo an earlier exposure")
+	await _press(KEY_G)
+	await _press(KEY_V)
+	_check(guide.exposed_practice_word("TODAY!") and guide.exposed_practice_word("The answer."),
+		"changing the shown pair retains words already revealed in this scene")
+	await _type("Good morning.")
+	_check(game.session.lesson_attempts().back().get("mode") == "independent", "a phrase without exposed words stays independent")
+
+
+func _scene_action_lessons() -> void:
+	var world = game.world
+	course.profile.completed["door"] = "independent"
+	_check(guide.start_course(3), "lesson 4 starts in the actual classroom")
+	_check(not guide.exposed_practice_word("today"), "changing lessons clears the previous scene's shown words")
+	_check(not world._window_open, "the window initially needs opening")
+	await _type("Please don't open the window.")
+	_check(not course.finished() and not world._window_open and not course._spoken, "a negated request does not start or complete lesson 4")
+	await _type("Leo, please open the window.")
+	_check(not course.finished(), "lesson 4 waits while Leo approaches the window")
+	await _wait_pupil("leo")
+	_check(not course.finished() and world._window_motion.is_running(), "lesson 4 also waits for the opening animation")
+	await _wait_course_step(1)
+	_check(course.finished() and world._window_open, "Leo opens the actual window before lesson 4 completes")
+	await _advance(50)
+	_check(guide.start_course(3), "completed lesson 4 can be replayed")
+	await _advance(3)
+	_check("Окно уже открыто" in guide._controls.text, "an already-open window gives preparation instructions")
+	await _type("Leo, please open the window.")
+	await _wait_pupil("leo")
+	_check(not course.finished() and world._window_open, "an already-open window and a no-op do not count")
+	game.player.global_position = Vector3(-3.2, 0.02, -0.05)
+	game.player.rotation.y = PI * 0.5
+	game.player.camera.rotation.x = 0.0
+	await _advance(5)
+	_check(game.interaction.selected() == "window", "teacher can aim at the actual window")
+	await _press(KEY_E)
+	_check(not world._window_open, "E lets the teacher prepare the window without an automatic reset")
+	await _advance(50)
+	game.player.global_position = Vector3(0.0, 0.04, 4.75)
+	await _type("Leo, please open the window.")
+	await _wait_pupil("leo")
+	await _wait_course_step(1)
+	_check(course.finished() and world._window_open, "the replay completes after the prepared window is opened")
+	await _advance(50)
+	_check(guide.start_course(3), "lesson 4 can be replayed for a changed scene")
+	game.player.global_position = Vector3(-3.2, 0.02, -0.05)
+	game.player.rotation.y = PI * 0.5
+	game.player.camera.rotation.x = 0.0
+	await _advance(5)
+	await _press(KEY_E)
+	await _advance(50)
+	game.player.global_position = Vector3(0.0, 0.04, 4.75)
+	game.students.actors["leo"].global_position = Vector3(2.0, 0.01, 3.8)
+	await _type("Leo, please open the window.")
+	_check(game.students.is_busy("leo"), "Leo is still approaching when the scene changes")
+	game.player.global_position = Vector3(-3.2, 0.02, -0.05)
+	game.player.rotation.y = PI * 0.5
+	game.player.camera.rotation.x = 0.0
+	await _advance(5)
+	await _press(KEY_E)
+	await _advance(50)
+	game.player.global_position = Vector3(0.0, 0.04, 4.75)
+	await _wait_pupil("leo")
+	await _advance(5)
+	_check(not course.finished() and not course._spoken and "Окно уже открыто" in guide._controls.text,
+		"a teacher opening the window mid-request cannot credit Leo's no-op, and preparation is offered")
+	_check(guide.start_course(3), "the unfinished lesson can continue with a simulated clarification")
+	game.player.global_position = Vector3(-3.2, 0.02, -0.05)
+	game.player.rotation.y = PI * 0.5
+	game.player.camera.rotation.x = 0.0
+	await _advance(5)
+	await _press(KEY_E)
+	await _advance(50)
+	game.player.global_position = Vector3(0.0, 0.04, 4.75)
+	game.session._remember("teacher", "Please open it.", "leo", "independent", "text")
+	game.session._remember("student", "Which one?", "leo", "test")
+	game.session._remember("teacher", "The window.", "leo", "independent", "text")
+	_check(course._spoken and not course.finished(), "a simulated pupil clarification combines both parts and still waits for action")
+	game.session._respond("leo", "Okay.", [{"verb": "open", "object": "window", "target": ""}], "test")
+	await _wait_pupil("leo")
+	await _wait_course_step(1)
+	_check(course.finished() and world._window_open, "the clarified request completes only after the actual window opens")
+	await _advance(50)
+
+	for id in ["blue", "battery", "plan"]:
+		course.profile.completed[id] = "independent"
+	_check(guide.start_course(7), "lesson 8 starts in the actual classroom")
+	await _advance(3)
+	_check(not world._door_open and "Дверь уже закрыта" in guide._controls.text, "an already-closed door gives preparation instructions")
+	await _type("Please don't close the door.")
+	_check(course.step == 0 and not course._spoken and not world._door_open, "a negated request does not complete lesson 8")
+	await _type("Leo, please close the door.")
+	await _wait_pupil("leo")
+	_check(course.step == 0 and not world._door_open, "an already-closed door and a no-op do not count")
+	game.player.global_position = Vector3(3.4, 0.02, -3.1)
+	game.player.rotation.y = 0.0
+	game.player.camera.rotation.x = deg_to_rad(-18.0)
+	await _advance(5)
+	_check(game.interaction.selected() == "door", "teacher can aim at the actual door")
+	await _press(KEY_E)
+	_check(world._door_open, "E lets the teacher prepare the door without an automatic reset")
+	await _advance(55)
+	game.player.global_position = Vector3(0.0, 0.04, 4.75)
+	await _type("Leo, please close the door.")
+	_check(course.step == 0, "lesson 8 waits while Leo approaches the door")
+	await _wait_pupil("leo")
+	_check(course.step == 0 and world._door_motion.is_running(), "lesson 8 also waits for the closing animation")
+	await _wait_course_step(1)
+	_check(course.step == 1 and not world._door_open, "Leo closes the actual door before the next question")
+	await _type("Is the door closed?")
+	_check(course.finished(), "a question about the closed door completes lesson 8")
+
+
+func _wait_pupil(actor: String) -> void:
+	for frame in 1500:
+		if not game.students.is_busy(actor):
+			break
+		await physics_frame
+	await _advance(4)
+
+
+func _wait_course_step(step: int) -> void:
+	for frame in 120:
+		if course.step >= step:
+			break
+		await physics_frame
+	await _advance(2)
 
 
 func _deliver_box() -> void:

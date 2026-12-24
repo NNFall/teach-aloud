@@ -21,6 +21,7 @@ var _spoken := false
 var _step_help := false
 var _matched: Array[String] = []
 var _recorded_actor := ""
+var _pending_scene_request: Dictionary = {}
 
 
 func setup(persist: bool, old_words: Array) -> void:
@@ -111,6 +112,7 @@ func _clear_step() -> void:
 	_step_help = false
 	_matched.clear()
 	_recorded_actor = ""
+	_pending_scene_request.clear()
 	message = ""
 
 
@@ -159,7 +161,7 @@ func note_hint() -> void:
 		used_hint = true
 
 
-func submit(row: Dictionary) -> bool:
+func submit(row: Dictionary, scene_state: Dictionary = {}) -> bool:
 	# A pupil answer, a replay, or rejected speech must never advance a node.
 	if not active() or finished() or row.get("role") != "teacher" or row.get("uncertain", false):
 		return false
@@ -171,29 +173,80 @@ func submit(row: Dictionary) -> bool:
 	var task := target()
 	var helped: bool = used_hint or row.mode == "with_hint"
 	used_hint = helped
+	var required_action: Dictionary = task.get("scene_action", {})
+	if not required_action.is_empty() and _negates_action(text, str(required_action.verb)):
+		_pending_scene_request.clear()
+		message = "Попроси выполнить действие из задания."
+		return false
+	var checked_text := text
+	if not _pending_scene_request.is_empty():
+		if row.get("actor") == _pending_scene_request.get("actor") and _pending_scene_request.get("asked", false) and _matches_any(text, task.need[1]):
+			checked_text = str(_pending_scene_request.text) + " " + text
+			helped = helped or bool(_pending_scene_request.get("helped", false))
+		else:
+			_pending_scene_request.clear()
 	var matched: Array[String] = []
 	for group: Array in task.need:
 		var recognized := false
 		for option: String in group:
-			if LEXICON.matches(text, option):
+			if LEXICON.matches(checked_text, option):
 				recognized = true
 				if option in profile.words and option not in matched:
 					matched.append(option)
 				break
 		if not recognized:
+			if not required_action.is_empty() and _matches_any(text, task.need[0]) and not _matches_any(text, task.need[1]) and scene_state.get("id") == required_action.object and scene_state.has("open") and bool(scene_state.open) != bool(required_action.open):
+				_pending_scene_request = {"actor": row.get("actor", ""), "text": text, "helped": helped, "asked": false}
+				message = "Уточни ученику, какой предмет нужен."
+				return false
 			message = "Добавь деталь из задания." if is_review() and group != task.need.front() else "Попробуй ещё раз. Нужно слово из задания."
 			return false
-	if LEXICON.word_count(text) < int(task.get("min", 1)):
+	if LEXICON.word_count(checked_text) < int(task.get("min", 1)):
 		message = "Добавь пару слов по ситуации."
 		return false
 	if task.get("question", false) and not LEXICON.is_question(text):
 		message = "Теперь задай вопрос ученику."
 		return false
+	if not required_action.is_empty():
+		if scene_state.get("id") != required_action.object or not scene_state.has("open"):
+			message = "Не удалось проверить состояние предмета. Попробуй ещё раз."
+			return false
+		if bool(scene_state.open) == bool(required_action.open):
+			message = "Сначала подготовь предмет, затем повтори просьбу."
+			return false
 	_spoken = true
+	_pending_scene_request.clear()
 	_recorded_actor = str(row.get("actor", ""))
 	_step_help = helped
 	_matched = matched
 	return _try_finish()
+
+
+static func _matches_any(text: String, options: Array) -> bool:
+	for option: String in options:
+		if LEXICON.matches(text, option):
+			return true
+	return false
+
+
+func note_scene_clarification(actor: String, text: String) -> void:
+	if _pending_scene_request.is_empty() or actor != _pending_scene_request.get("actor"):
+		return
+	var question := text.to_lower().strip_edges()
+	var reference := RegEx.create_from_string("\\b(which|what|show me)\\b")
+	if question.ends_with("?") and reference.search(question) != null:
+		_pending_scene_request["asked"] = true
+	else:
+		_pending_scene_request.clear()
+
+
+static func _negates_action(text: String, verb: String) -> bool:
+	# Do not treat "don't open" as a request to open. Limit this guard to the
+	# target verb, so "don't close it; open the window" remains a valid request.
+	var target := "open(?:s|ed|ing)?|unlatch(?:es|ed|ing)?" if verb == "open" else "clos(?:e|es|ed|ing)|shut(?:s|ting)?"
+	var pattern := "\\b(?:don't|do\\s+not|doesn't|does\\s+not|didn't|did\\s+not|never|not|cannot|can't|without|avoid|no\\s+need\\s+to)(?:\\s+[a-z']+){0,4}\\s+(?:" + target + ")\\b"
+	var matcher := RegEx.create_from_string(pattern)
+	return matcher.search(text.to_lower().replace("’", "'").replace(",", " ")) != null
 
 
 func interaction(event: Dictionary) -> bool:
@@ -219,15 +272,30 @@ func delivery(actor: String, action: Dictionary, success: bool, on_desk: bool) -
 	return false
 
 
+func scene_action_result(actor: String, action: Dictionary, success: bool, scene_state: Dictionary) -> bool:
+	if not active() or finished() or not _spoken or actor != _recorded_actor:
+		return false
+	var required: Dictionary = target().get("scene_action", {})
+	if required.is_empty() or action.get("verb") != required.verb or action.get("object") != required.object:
+		return false
+	if success and scene_state.get("id") == required.object and scene_state.has("open") and bool(scene_state.open) == bool(required.open):
+		_performed = true
+		return _try_finish()
+	_spoken = false
+	_recorded_actor = ""
+	message = "Ученик не смог выполнить просьбу. Попробуй ещё раз."
+	return false
+
+
 func _try_finish() -> bool:
 	var task := target()
 	if not _spoken:
 		message = "Действие выполнено. Теперь скажи фразу."
 		return false
 	if not _performed:
-		for key in ["delivery", "show", "rotate"]:
+		for key in ["delivery", "show", "rotate", "scene_action"]:
 			if task.get(key, false):
-				message = {"delivery": "Жду синюю коробку на твоём столе.", "show": "Теперь покажи кубик правой кнопкой мыши.", "rotate": "Поверни грань кубика на T."}[key]
+				message = {"delivery": "Жду синюю коробку на твоём столе.", "show": "Теперь покажи кубик правой кнопкой мыши.", "rotate": "Поверни грань кубика на T.", "scene_action": "Жду, пока ученик выполнит просьбу."}[key]
 				return false
 	assisted = assisted or _step_help
 	profile.practice_words(_matched, _step_help, int(repeat_task.scene) if is_review() else -1)

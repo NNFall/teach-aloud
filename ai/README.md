@@ -8,14 +8,40 @@ or service secret configuration. Keep the OpenAI key on the server. Provide
 the game session token separately to the authorized player.
 
 ```sh
+# In a dedicated virtual environment, install support for the /live route.
+python3 -m pip install -r ai/requirements.txt
 python3 ai/server.py --port 8800
 ```
 
 The backend binds to `127.0.0.1`. Serve its routes through your HTTPS reverse
-proxy, forwarding the `X-Leo-Token` header. Allow all five routes below and
+proxy, forwarding the `X-Leo-Token` header. Allow the HTTP routes below and
 disable proxy buffering for streamed speech. Run the backend under the server's
 process supervisor. Classroom turns, private hints or reviews, and automatic phrase checks
 each have an independent request slot.
+
+## Push-to-talk WebSocket
+
+Expose `GET /live` on the same HTTPS origin and path prefix. Forward a WebSocket
+upgrade over HTTP/1.1 with the Upgrade and Connection headers, preserve the
+session header and allow at least 60 seconds of idle time. The server verifies
+the token before upgrading. The native game sends no browser Origin. Without
+the optional package, `live_voice` is false and the client uses the HTTP routes.
+
+After the server sends `ready` (rate 24000), the client can send `ping` or
+`begin` as JSON. While the button is down, send binary little-endian mono PCM16
+chunks at 24 kHz, normally 80 ms each. `cancel` abandons the current recording.
+Release sends `{"type":"commit","context":{...}}`. The server accepts 0.2–30
+seconds of audio. The `turn` event contains the checked result under `data`.
+After game validation the client can send `speak` with text, actor and speed.
+It receives the same start/audio/done events as the streaming HTTP endpoint.
+
+The game keeps the authenticated connection to the classroom server open
+while active. Each press starts separate upstream OpenAI Realtime connections
+for the spoken turn and its voice reply. The latter is prepared in parallel.
+The game can reuse the previous fully played question for an exact repeat
+when text, pupil and speed match. Server logs contain stage timings and
+outcome codes. Client latency logs stop at playback start, before any device
+output delay.
 
 ## HTTP contract
 
@@ -23,7 +49,7 @@ Every request uses `X-Leo-Token`. Send POST bodies as `application/json`.
 
 | Route | Request | Successful response |
 |---|---|---|
-| `GET /health` | None | `{ok, has_key, mode, source, cloud_status, blocked, error, speech_stream, coach, line_feedback}` |
+| `GET /health` | None | `{ok, has_key, mode, source, cloud_status, blocked, error, speech_stream, live_voice, coach, line_feedback}` |
 | `POST /turn` | `{audio, context, slide_image?}` or `{text, context, slide_image?}` | `{ok, actor, speech, actions, transcript, uncertain, source}` |
 | `POST /speak` | `{text, actor, speed, stream?}` | `{ok, audio, source}` or NDJSON |
 | `POST /slide` | `{image}` | `{ok, description, question, source}` |
@@ -43,9 +69,9 @@ with `source: "cloud"` and `rate: 24000` precedes `audio` events. Each
 event indicates completion. Discard incomplete audio on `error` or premature
 disconnect. The default non-streaming response is a base64 WAV.
 
-The game sends a completed microphone recording after the user releases the
-push-to-talk button. The backend submits it to OpenAI Realtime via the official
-WebSocket with automatic turn detection disabled. Realtime returns a function
+The HTTP fallback sends a complete recording on release. Both transports use
+OpenAI Realtime with automatic turn detection disabled. Only an explicit commit
+asks for a response. Realtime returns a function
 tool result containing the pupil's intended actions and reply. The game checks
 and executes those actions. Realtime synthesizes the verified short reply.
 Typed turns and individual slide analysis use the official OpenAI Responses API.

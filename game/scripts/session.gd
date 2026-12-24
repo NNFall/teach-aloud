@@ -91,7 +91,7 @@ func submit_text(input: String) -> void:
 	if not addressee.is_empty():
 		active_student = addressee
 	var context := get_context()
-	var mode := _attempt_mode()
+	var mode := _attempt_mode(text)
 	_has_hint = false
 	_remember("teacher", text, active_student, mode, "text")
 	if _test_mode:
@@ -150,7 +150,7 @@ func tick() -> void:
 	if _replies.is_empty() or _awaiting_voice():
 		return
 	var next: Dictionary = _replies.pop_front()
-	_deliver_now(str(next["actor"]), str(next["text"]), str(next["mode"]))
+	_deliver_now(str(next["actor"]), str(next["text"]), str(next["mode"]), next.get("repeat_previous", false))
 
 
 func give_floor() -> void:
@@ -197,8 +197,10 @@ func _test_question(actor: String, page: Dictionary) -> void:
 		_deliver(actor, "What are we making today?", "question")
 
 
-func _attempt_mode() -> String:
+func _attempt_mode(text: String = "") -> String:
 	var exposed: bool = is_instance_valid(practice_guide) and practice_guide.has_method("has_course_hint") and practice_guide.has_course_hint()
+	if is_instance_valid(practice_guide) and practice_guide.has_method("exposed_practice_word"):
+		exposed = exposed or practice_guide.exposed_practice_word(text)
 	return "with_hint" if _has_hint or exposed else "independent"
 
 
@@ -432,7 +434,7 @@ func _receive_turn(data: Dictionary) -> void:
 		_respond(actor, str(data.get("speech", "Could you finish that?")), [], "cloud")
 		return
 	if transcribed:
-		_remember("teacher", input, actor, _attempt_mode(), "voice")
+		_remember("teacher", input, actor, _attempt_mode(input), "voice")
 		_has_hint = false
 	var spoken := str(data.get("speech", "")).strip_edges()
 	var kind := str(request["kind"])
@@ -446,7 +448,10 @@ func _receive_turn(data: Dictionary) -> void:
 		_clarifications[actor] = {"question": spoken, "request": input}
 	else:
 		_clarifications.erase(actor)
-	_respond(actor, spoken, actions, "cloud")
+	if actions is Array and actions.is_empty() and data.get("repeat_previous", false):
+		_deliver(actor, spoken, "cloud", true)
+	else:
+		_respond(actor, spoken, actions, "cloud")
 
 
 func _needs_reference(request: String, reply: String) -> bool:
@@ -609,29 +614,32 @@ func _current_slide_request(request: Dictionary) -> bool:
 		and int(slides.context().get("index", 0)) == int(request["index"])
 
 
-func _deliver(actor: String, raw_text: String, mode: String) -> void:
+func _deliver(actor: String, raw_text: String, mode: String, repeat_previous := false) -> void:
 	var text := raw_text.strip_edges()
 	if text.is_empty():
 		ui.notify("Сервер не вернул реплику.", 5.0)
 		return
 	if _awaiting_voice() or not _replies.is_empty():
-		_replies.push_back({"actor": actor, "text": text, "mode": mode})
+		_replies.push_back({"actor": actor, "text": text, "mode": mode, "repeat_previous": repeat_previous})
 		return
-	_deliver_now(actor, text, mode)
+	_deliver_now(actor, text, mode, repeat_previous)
 
 
 func _awaiting_voice() -> bool:
 	return voice.recording or voice.busy or voice.playing_speech() or not _speech.is_empty() or not _queued_turn.is_empty()
 
 
-func _deliver_now(actor: String, text: String, mode: String) -> void:
+func _deliver_now(actor: String, text: String, mode: String, repeat_previous := false) -> void:
 	_latest_reply.clear()
 	ui.hide_speech()
 	_remember("hint" if mode == "hint" else "student", text, actor, mode)
 	var spoken: bool = bool(options.get("voice", true)) and using_ai() and voice.can_speak
 	if spoken:
 		_speech = {"actor": actor, "text": text}
-		voice.speak(actor, text, clampf(float(options.get("speed", 1.0)), 0.25, 1.5))
+		var speed := clampf(float(options.get("speed", 1.0)), 0.25, 1.5)
+		if repeat_previous and voice.has_method("play_cached_reply") and voice.play_cached_reply(actor, text, speed):
+			return
+		voice.speak(actor, text, speed)
 	else:
 		_show_text_reply(actor, text)
 		students.set_speaking(actor, true)

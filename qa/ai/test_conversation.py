@@ -119,7 +119,22 @@ class ConversationTests(unittest.TestCase):
             result, calls = self.check_voice("I don't understand.", voice_proposal(reply),
                                              context, {"speech": "Can you say that again?"})
             self.assertEqual((result["speech"], result["actions"]), (question, []))
-            self.assertEqual(len(calls), 2)
+            self.assertTrue(result["repeat_previous"])
+            self.assertEqual(calls, [("realtime", None)])
+
+    def test_replay_is_limited_to_the_previous_question_and_same_pupil(self):
+        question = "Which wheel should we use?"
+        context = scene(history=[pupil_line(question, "question")])
+        result, calls = self.check_voice("I don't understand.", voice_proposal("Which wheel?"), context)
+        self.assertEqual(result["speech"], "Which wheel?")
+        self.assertNotIn("repeat_previous", result)
+        self.assertEqual(len(calls), 1)
+        result, _ = self.check_voice("I don't understand.", voice_proposal(question), context)
+        self.assertTrue(result["repeat_previous"])
+        context["history"] = [pupil_line(question, "question", "max")]
+        result, _ = self.check_voice("I don't understand.", voice_proposal("Okay."), context,
+                                      {"speech": "Can I explain it?"})
+        self.assertNotIn("repeat_previous", result)
 
     def test_uses_safe_reply_if_repair_repeats_the_old_topic(self):
         context = scene(history=[pupil_line("How many bolts are on the shelf?", "question")])
@@ -151,6 +166,38 @@ class ConversationTests(unittest.TestCase):
                                              repair={"speech": "Good morning!"})
             self.assertEqual(result["speech"], "Good morning!")
             self.assertEqual(len(calls), 2)
+
+    def test_teacher_can_forbid_a_classroom_action(self):
+        action = {"verb": "open", "object": "window", "target": ""}
+        for words in ("Please don't open the window.", "Leo, do not open it.", "Never open it."):
+            result, _ = self.check_voice(words, voice_proposal("All right.", [action]),
+                                         repair=APIError("Service is temporarily busy."))
+            self.assertEqual((result["actions"], result["speech"]), ([], "Okay, I won't."))
+        result, calls = self.check_voice("Why don't you open the window?", voice_proposal("Okay.", [action]))
+        self.assertEqual((result["actions"], len(calls)), ([action], 1))
+
+    def test_naming_echo_uses_verified_classroom_state_without_retry(self):
+        for noun, utterance, is_open, expected in (
+                ("door", "Door.", False, "The door is closed."),
+                ("window", "Big window!", True, "The window is open.")):
+            context = scene(practice_goal="Name the object.",
+                            targets=[{"id": noun, "openable": True, "open": is_open}])
+            result, calls = self.check_voice(utterance, voice_proposal(utterance), context)
+            self.assertEqual((result["speech"], result["actions"]), (expected, []))
+            self.assertEqual(calls, [("realtime", None)])
+            for reply in ("Shall I open it?", f"Which {noun}?"):
+                result, _ = self.check_voice(utterance, voice_proposal(reply), context)
+                self.assertEqual(result["speech"], reply)
+            label = utterance.rstrip(".!")
+            for reply in ("Which box do you mean?", "Which one?", f"{label} is the word.",
+                          f"The word is {label}.", f"Yes, {label}."):
+                result, calls = self.check_voice(utterance, voice_proposal(reply), context)
+                self.assertEqual((result["speech"], result["actions"]), (expected, []))
+                self.assertEqual(calls, [("realtime", None)])
+        for context in (scene(), scene(practice_goal="Name it."),
+                        scene(practice_goal="Name it.", targets=[{"id": "window", "openable": True}])):
+            result, _ = self.check_voice("Window.", voice_proposal("Window."), context)
+            self.assertEqual(result["speech"], "Window.")
 
     def test_single_words_do_not_authorize_actions_even_in_practice(self):
         context = scene(practice_words=["window", "door", "tool"])

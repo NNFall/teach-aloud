@@ -5,6 +5,7 @@ No proposed action is executed here: the game validates and performs it later.
 """
 from array import array
 import base64
+from contextlib import contextmanager
 import errno
 import io
 import json
@@ -21,13 +22,18 @@ import time
 import wave
 
 from dialogue import ACTIONS, ACTORS, MAX_ACTIONS, TURN_INSTRUCTIONS, TURN_SCHEMA, model_context
-from openai_client import APIError, status_message
+from openai_client import APIError, _LiveConnection, status_message
 from realtime import RealtimeError, RealtimeSocket
 
 
 RATE = 24000
 CHUNK_BYTES = 16000
 MAX_SECONDS = 30
+LIVE_SETUP_SECONDS = 6
+LIVE_APPEND_SECONDS = 3
+LIVE_FIRST_DECISION_SECONDS = 9
+MIN_LIVE_PCM_BYTES = RATE * 2 // 10
+MAX_LIVE_PCM_BYTES = RATE * 2 * MAX_SECONDS
 MAX_IMAGE_BYTES = 3 * 1024 * 1024
 MAX_CONTEXT_BYTES = 32 * 1024
 MAX_ARGUMENT_BYTES = 64 * 1024
@@ -264,7 +270,7 @@ def _parse_response(response):
     return data
 
 
-def _voice_session(stream, pcm, context, image):
+def _start_voice_session(stream):
     stream.send({
         "type": "session.update",
         "session": {
@@ -302,8 +308,10 @@ def _voice_session(stream, pcm, context, image):
             audio = event.get("session", {}).get("audio", {}).get("input", {})
             if "turn_detection" not in audio or audio["turn_detection"] is not None:
                 raise APIError("OpenAI could not disable automatic turn detection.")
-            break
+            return
 
+
+def _send_context(stream, context, image=None):
     context_text = json.dumps(model_context(context), ensure_ascii=False, separators=(",", ":"))
     content = [{"type": "input_text", "text": "Lesson context (before the new audio): " + context_text}]
     if image is not None:
@@ -313,10 +321,27 @@ def _voice_session(stream, pcm, context, image):
         })
     stream.send({"type": "conversation.item.create",
                  "item": {"type": "message", "role": "user", "content": content}})
+
+
+def _send_pcm(stream, pcm):
     for start in range(0, len(pcm), CHUNK_BYTES):
         stream.send({"type": "input_audio_buffer.append",
                      "audio": base64.b64encode(pcm[start:start + CHUNK_BYTES]).decode("ascii")})
+
+
+def _request_voice_response(stream):
+    stream.send({"type": "response.create", "response": {
+        "output_modalities": ["text"], "tool_choice": {"type": "function", "name": FUNCTION},
+    }})
+
+
+def _commit_voice(stream, *, eager=False):
+    started = time.monotonic()
     stream.send({"type": "input_audio_buffer.commit"})
+    # Realtime processes the events on one ordered WebSocket. The reply is still
+    # gated on the acknowledgement and the transcript of its specific audio item.
+    if eager:
+        _request_voice_response(stream)
 
     # The transcription can arrive before the commit acknowledgement or after the model response.
     results = {}
@@ -324,6 +349,7 @@ def _voice_session(stream, pcm, context, image):
     committed_id = None
     transcript = ""
     response = None
+    done_event = None
     try:
         while response is None or not transcript:
             event = stream.receive()
@@ -345,8 +371,11 @@ def _voice_session(stream, pcm, context, image):
                     "conversation.item.input_audio_transcription.completed",
                     "conversation.item.input_audio_transcription.failed"):
                 results[item_id] = event
-            elif kind == "response.done" and committed_id is not None:
-                response = _parse_response(event.get("response"))
+            elif kind == "response.done" and done_event is None and (eager or committed_id is not None):
+                done_event = event
+                if eager:
+                    LOG.info("stage=live_voice commit_to_decision_ms=%d",
+                             round((time.monotonic() - started) * 1000))
 
             if committed_id is not None and committed_id in results:
                 recognition = results.pop(committed_id)
@@ -355,15 +384,19 @@ def _voice_session(stream, pcm, context, image):
                 words = recognition.get("transcript")
                 transcript = words.strip() if isinstance(words, str) else ""
                 scores = recognition.get("logprobs") or deltas.pop(committed_id, [])
+                if eager:
+                    LOG.info("stage=live_voice commit_to_transcript_ms=%d",
+                             round((time.monotonic() - started) * 1000))
                 if not transcript:
                     raise _UncertainRecognition("transcript_empty")
                 if _uncertain(transcript, scores):
                     raise _UncertainRecognition("transcript_low_confidence", transcript)
 
-            if first_commit:
-                stream.send({"type": "response.create", "response": {
-                    "output_modalities": ["text"], "tool_choice": {"type": "function", "name": FUNCTION},
-                }})
+            if committed_id is not None and done_event is not None and response is None:
+                response = _parse_response(done_event.get("response"))
+
+            if first_commit and not eager:
+                _request_voice_response(stream)
     except (RealtimeError, OSError, EOFError) as error:
         if isinstance(error, TimeoutError) and response is not None and not transcript:
             raise _UncertainRecognition("transcript_timeout") from None
@@ -377,17 +410,26 @@ def _voice_session(stream, pcm, context, image):
     return response, transcript, False
 
 
-def _voice_attempt(key, model, timeout, pcm, context, image):
+@contextmanager
+def _voice_errors():
     try:
-        with RealtimeSocket(key, model, timeout) as stream:
-            return _voice_session(stream, pcm, context, image)
+        yield
     except (RealtimeError, OSError, EOFError) as error:
         raise _connection_error(error) from None
     except (ValueError, TypeError, KeyError, AttributeError, struct.error):
         raise APIError("Could not receive an OpenAI voice response.") from None
 
 
-def _attempt_turn(key, model, timeout, deadline, pcm, context, image):
+def _voice_attempt(key, model, timeout, pcm, context, image):
+    with _voice_errors():
+        with RealtimeSocket(key, model, timeout) as stream:
+            _start_voice_session(stream)
+            _send_context(stream, context, image)
+            _send_pcm(stream, pcm)
+            return _commit_voice(stream)
+
+
+def _attempt_turn(context, timeout, deadline, run_attempt):
     earlier = ""
     recognition_issue = False
     last_error = None
@@ -398,8 +440,7 @@ def _attempt_turn(key, model, timeout, deadline, pcm, context, image):
             break
         reason = "internal_error"
         try:
-            result = _voice_attempt(key, model, min(timeout, ATTEMPT_SECONDS, remaining),
-                                    pcm, context, image)
+            result = run_attempt(attempt, min(timeout, ATTEMPT_SECONDS, remaining))
         except (_UncertainRecognition, _RetryableVoiceError) as error:
             reason = error.reason
             if isinstance(error, _UncertainRecognition):
@@ -427,10 +468,15 @@ def _attempt_turn(key, model, timeout, deadline, pcm, context, image):
     raise last_error
 
 
-def coordinate_voice(key, wav_bytes, context, image=None,
-                     model="gpt-realtime-2.1-mini", timeout=24):
+def _validate_voice_config(key, model, timeout):
     if not isinstance(key, str) or not key or not key.isascii() or any(ch.isspace() for ch in key):
         raise APIError("The OpenAI API key is missing or invalid.", blocked=True)
+    if (not isinstance(model, str) or not model.strip()
+            or type(timeout) not in (int, float) or not 0 < timeout < float("inf")):
+        raise APIError("The voice configuration is invalid.")
+
+
+def _validate_context(context):
     if not isinstance(context, dict):
         raise APIError("The lesson context is invalid.")
     try:
@@ -438,12 +484,117 @@ def coordinate_voice(key, wav_bytes, context, image=None,
             raise APIError("The lesson context is too large.")
     except (ValueError, TypeError):
         raise APIError("The lesson context is invalid.") from None
+
+
+class LiveVoice:
+    """Keep a single manual Realtime turn open while the teacher records."""
+
+    def __init__(self, key, model, timeout, on_success):
+        _validate_voice_config(key, model, timeout)
+        self._key = key
+        self._model = model
+        self._timeout = timeout
+        self._on_success = on_success
+        self._connection = _LiveConnection()
+        self._pcm = bytearray()
+        self._first_error = None
+        started = time.monotonic()
+        try:
+            with _voice_errors():
+                self._open(min(LIVE_SETUP_SECONDS, timeout))
+        except _RetryableVoiceError as error:
+            self._connection.disconnect()
+            self._first_error = error.with_traceback(None)
+        except APIError:
+            self.close()
+            raise
+        finally:
+            LOG.info("stage=live_voice setup_ms=%d", round((time.monotonic() - started) * 1000))
+
+    def _open(self, timeout):
+        stream = self._connection.open(lambda: RealtimeSocket(self._key, self._model, timeout))
+        _start_voice_session(stream)
+        return stream
+
+    def append(self, pcm):
+        audio = self._pcm
+        if audio is None:
+            raise APIError("The live voice session is closed or already committed.")
+        if not isinstance(pcm, bytes) or len(pcm) % 2:
+            raise APIError("The live voice recording must be mono PCM16 at 24 kHz.")
+        if len(audio) + len(pcm) > MAX_LIVE_PCM_BYTES:
+            raise APIError("The live voice recording exceeded the duration limit.")
+        audio.extend(pcm)
+        stream = self._connection.get()
+        if stream is None:
+            return
+        try:
+            with _voice_errors():
+                stream.deadline = time.monotonic() + min(self._timeout, LIVE_APPEND_SECONDS)
+                _send_pcm(stream, pcm)
+        except _RetryableVoiceError as error:
+            self._connection.disconnect()
+            self._first_error = error.with_traceback(None)
+        except APIError:
+            self.close()
+            raise
+
+    def finish(self, context):
+        audio = self._pcm
+        if audio is None:
+            raise APIError("The live voice session is closed or already committed.")
+        self._pcm = None
+        try:
+            _validate_context(context)
+            if len(audio) < MIN_LIVE_PCM_BYTES or not any(audio):
+                result = _fallback(context), "", True
+            else:
+                result = self._finish(context, bytes(audio))
+            self._connection.get()
+            self._on_success()
+            return result
+        finally:
+            self.close()
+
+    def _finish(self, context, pcm):
+        started = time.monotonic()
+        deadline = started + min(self._timeout, MAX_VOICE_SECONDS)
+
+        def attempt(number, seconds):
+            with _voice_errors():
+                try:
+                    stream = self._connection.get()
+                    if number == 1:
+                        error, self._first_error = self._first_error, None
+                        if error is not None:
+                            raise error
+                        stream.deadline = time.monotonic() + min(seconds, LIVE_FIRST_DECISION_SECONDS)
+                    else:
+                        stream = self._open(seconds)
+                        _send_pcm(stream, pcm)
+                    _send_context(stream, context)
+                    result = _commit_voice(stream, eager=True)
+                    self._connection.get()
+                    return result
+                finally:
+                    self._connection.disconnect()
+
+        return _await_voice(started, deadline,
+                            lambda: _attempt_turn(context, self._timeout, deadline, attempt))
+
+    def close(self):
+        self._pcm = None
+        self._connection.close()
+        self._first_error = None
+
+
+def coordinate_voice(key, wav_bytes, context, image=None,
+                     model="gpt-realtime-2.1-mini", timeout=24):
+    _validate_voice_config(key, model, timeout)
+    _validate_context(context)
     if image is not None and (not isinstance(image, bytes) or len(image) > MAX_IMAGE_BYTES
                               or not image.startswith(b"\x89PNG\r\n\x1a\n")):
         raise APIError("The lesson slide image must be PNG.")
-    if (not isinstance(model, str) or not model.strip()
-            or type(timeout) not in (int, float) or not 0 < timeout < float("inf")):
-        raise APIError("The voice configuration is invalid.")
     started = time.monotonic()
     deadline = started + min(timeout, MAX_VOICE_SECONDS / 2) * 2
     pcm = _pcm_24k(wav_bytes)
@@ -452,13 +603,20 @@ def coordinate_voice(key, wav_bytes, context, image=None,
                  round((time.monotonic() - started) * 1000))
         return _fallback(context), "", True
 
-    # DNS resolution and buffered socket reads can outlast the socket's timeout.
-    # Bound the HTTP handler's wait even if a transport operation is still unwinding.
+    def attempt(_, remaining):
+        return _voice_attempt(key, model, remaining, pcm, context, image)
+
+    return _await_voice(started, deadline,
+                        lambda: _attempt_turn(context, timeout, deadline, attempt))
+
+
+def _await_voice(started, deadline, coordinate):
+    # DNS and buffered reads can outlast the socket's timeout.
     finished = Queue(maxsize=1)
 
     def run():
         try:
-            result = _attempt_turn(key, model, timeout, deadline, pcm, context, image)
+            result = coordinate()
         except Exception as error:
             finished.put((None, error))
         else:

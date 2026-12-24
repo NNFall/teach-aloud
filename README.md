@@ -33,7 +33,7 @@ Press **M** for the lesson map or launch the game with `-- --lessons`. Pick the 
 
 ![First three lessons completed and a word due for review](docs/images/course-map.png)
 
-The 12 short lessons progress from naming objects to short requests, two-turn conversations and three-turn teaching tasks. Two tasks also check events in the room, including a pupil delivering the correct box. **V** reveals a keyword, **H** requests help, and **B** reviews your attempts. **L** leaves the course for the free practice scenes.
+The 12 short lessons progress from naming objects to short requests, two-turn conversations and three-turn teaching tasks. Four lessons check the classroom itself. A pupil must finish opening a window, closing a door or delivering the right box. Showing the cube requires the teacher to handle it. **V** reveals a keyword, **H** requests help, and **B** reviews your attempts. **L** leaves the course for the free practice scenes.
 
 Load a D24 CSV in **Esc → История занятия**. The map can use 40 classroom terms in three situations each. A new task gives a Russian cue before you see any English. The game checks words, common forms, selected context clues and question patterns. It can miss valid alternatives. Successful recalls gradually space out practice. A hint brings the word back sooner. Local progress keeps your best result for each completed lesson.
 
@@ -51,13 +51,15 @@ Leo uses Echo and Max uses Ballad. Set a speed from **0.25×** to **1.5×**. The
 ## Present and review
 
 - Press **P** to show the included three-slide robotics lesson and use **← / →** or **Page Up / Page Down** to change pages. Both classroom displays follow the same slide. On a new slide, press **Q** to invite the selected pupil to ask a question about it.
-- The **Первый урок** guide is open by default and presents seven steps in Russian. Press **G** to collapse or expand it; `[` and `]` move back or forward through the steps. **L** cycles through the main lesson and three mini-lessons, restarting the selected lesson. **V** optionally selects up to two topic words from D24, or built-in lesson words when there are no matches; **B** requests a text review of the current lesson and sends only the task, selected words, brief scene details and up to 12 recent text turns. After the guide, continue with an open-ended lesson. [Full controls and setup in Russian](docs/ru.md)
+- The **Первый урок** guide is open by default and presents seven steps in Russian. Press **G** to collapse or expand it; `[` and `]` move back or forward through the steps. **L** cycles through the main lesson and three mini-lessons, restarting the selected lesson. **V** optionally selects up to two topic words from D24, or built-in lesson words when there are no matches. A phrase using a revealed word counts as assisted in that scene. **B** requests a text review of the current lesson and sends only the task, selected words, brief scene details and up to 12 recent text turns. After the guide, continue with an open-ended lesson. [Full controls and setup in Russian](docs/ru.md)
 - Press **I** to select one or more personal slides. PNG, JPEG and WebP open directly. PDF and PPTX use a local converter. Imported decks are kept in the application's local data. [Presentation setup](tools/PRESENTATION.md)
 - Open **История занятия** from the pause menu for a recap of this lesson. Independent attempts, attempts after a hint and unrecognised voice turns have separate counts. You can optionally load a D24 CSV for local matching with scene vocabulary. The full CSV is not sent to the server; at most two selected task words can be included in a practice request.
 
 ## Connect to a game server
 
 Deploy the Teach Aloud backend on your VPS and give the Windows client its HTTPS URL and session token. Set `TEACH_ALOUD_SERVER_URL` and `TEACH_ALOUD_SESSION_TOKEN` in the environment that starts the game, or put `url` and `token` in `user://connection.json` in the game's per-user data folder. [Server setup](ai/README.md)
+
+When live voice is available, the game keeps an authenticated WebSocket to the classroom server while active. It sends microphone audio only during push-to-talk, in 80 ms chunks. Release commits the turn, so pauses do not trigger a response. Each turn allows 30 seconds of audio. Older servers can still accept the completed recording over HTTPS.
 
 The backend uses official OpenAI Realtime for spoken turns and synthesized replies, with audio streaming enabled, and the OpenAI Responses API for typed turns, private coaching and slide analysis. When you send a turn, the game can include recent dialogue and the relevant classroom state. It sends the current slide image only on request, such as when you ask for a question about a new slide. Keep the OpenAI API key on the server. Keep server addresses, session tokens and private lesson material out of public commits.
 

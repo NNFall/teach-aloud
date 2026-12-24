@@ -4,7 +4,11 @@
 
 ```powershell
 godot --headless --audio-driver Dummy --path game --script ../tests/voice.gd
+godot --headless --audio-driver Dummy --path game --script ../tests/live_voice.gd
+godot --headless --audio-driver Dummy --path game --script ../tests/voice_hud.gd -- --no-service
 ```
+
+Проверка live_voice охватывает поток до отпускания, отмену, 30 секунд звука, обрыв и восстановление без дублирования начавшейся озвучки. В проверке перенаправления ожидается отказ WebSocket. Проверка voice_hud открывает игровую сцену без сервиса и сверяет подсказки в двух разрешениях.
 
 На Windows вместо `godot` можно указать путь к консольной версии Godot 4.8. Успешный запуск завершается кодом 0 и строкой `QA_RESULT failures=0`. Тест TLS намеренно подключается к самоподписанному сертификату: сообщение Godot об ошибке TLS-рукопожатия в этом месте ожидаемо.
 
