@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -55,10 +56,13 @@ class TestConversion(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def convert(self, source, output=None, env=None):
+    def convert(self, source, output=None, env=None, json_errors=False):
         output = output or self.work / "результат"
+        command = [sys.executable, str(PROGRAM), "--input", str(source), "--output", str(output)]
+        if json_errors:
+            command.append("--json-errors")
         result = subprocess.run(
-            [sys.executable, str(PROGRAM), "--input", str(source), "--output", str(output)],
+            command,
             text=True, encoding="utf-8", capture_output=True, timeout=160, env=env,
         )
         return result, output
@@ -110,6 +114,23 @@ class TestConversion(unittest.TestCase):
         self.assert_clean_error(result, folder)
         self.assertIn("внешняя ссылка", result.stderr)
         self.assertIn("PDF", result.stderr)
+
+    def test_pptx_with_long_cyrillic_deck_path(self):
+        source = self.work / "Урок №2 — Робот.pptx"
+        make_pptx(source)
+        folder = self.work / ("Презентации урока " * 4 + "2026") / "_converted"
+        result, folder = self.convert(source, output=folder, json_errors=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((result.stdout, result.stderr), ("", ""))
+        self.assert_images(folder, 3)
+
+    def test_godot_error_is_ascii_and_decodes_to_russian(self):
+        source = self.work / "Внешняя ссылка.pptx"
+        make_pptx(source, hyperlink=True)
+        result, folder = self.convert(source, json_errors=True)
+        self.assert_clean_error(result, folder)
+        self.assertTrue(result.stderr.isascii())
+        self.assertIn("внешняя ссылка", json.loads(result.stderr))
 
     def test_embedded_active_object_is_refused(self):
         source = self.work / "embedded.pptx"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -144,7 +145,7 @@ def convert_pptx(source: Path, temp: Path) -> Path:
         raise PresentationError(
             "Для PPTX нужен установленный LibreOffice. Можно сохранить презентацию как PDF и загрузить PDF."
         )
-    profile = temp / "office-profile"
+    profile = temp / "profile"
     user_profile = profile / "user"
     user_profile.mkdir(parents=True)
     (user_profile / "registrymodifications.xcu").write_text(PROFILE_CONFIG, encoding="utf-8")
@@ -236,12 +237,18 @@ def run_conversion(source: Path, output: Path):
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise PresentationError("Выбери отдельную пустую папку для результата.")
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".leo-presentation-", dir=output) as temp_name:
+    with tempfile.TemporaryDirectory(prefix=".ta-", dir=output) as temp_name:
         temp = Path(temp_name)
-        pdf = source if source.suffix.lower() == ".pdf" else convert_pptx(source, temp)
         rendered = temp / "slides"
         rendered.mkdir()
-        render_pdf(pdf, rendered)
+        if source.suffix.lower() == ".pptx":
+            # LibreOffice creates deeply nested files in its private profile.
+            # Keep it out of the potentially long deck path on Windows, while
+            # staging PNGs next to their destination for same-volume replace.
+            with tempfile.TemporaryDirectory(prefix="ta-") as office_dir:
+                render_pdf(convert_pptx(source, Path(office_dir)), rendered)
+        else:
+            render_pdf(source, rendered)
         moved = []
         try:
             for slide in sorted(rendered.glob("slide-*.png")):
@@ -259,19 +266,23 @@ def run_conversion(source: Path, output: Path):
 def main():
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    json_errors = False
     try:
         parser = Parser(description="Преобразовать PDF или PPTX в картинки слайдов.")
         parser.add_argument("--input", required=True, help="Один PDF или PPTX")
         parser.add_argument("--output", required=True, help="Пустая папка для PNG")
+        parser.add_argument("--json-errors", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
+        json_errors = args.json_errors
         run_conversion(Path(args.input), Path(args.output))
         return 0
     except PresentationError as error:
-        print(" ".join(str(error).splitlines()), file=sys.stderr)
-        return 2
+        message = " ".join(str(error).splitlines())
     except Exception:
-        print("Не удалось обработать презентацию. Попробуй сохранить её как PDF.", file=sys.stderr)
-        return 2
+        message = "Не удалось обработать презентацию. Попробуй сохранить её как PDF."
+    # Godot's OS.execute may decode a Windows pipe using the system code page.
+    print(json.dumps(message, ensure_ascii=True) if json_errors else message, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

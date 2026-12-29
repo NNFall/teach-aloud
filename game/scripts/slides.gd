@@ -545,7 +545,7 @@ func _convert_document(slides: Array, errors: Array[String], directory: String, 
 		errors.append("Не удалось создать временную папку конвертации.")
 		return
 	var output: Array = []
-	var arguments = PackedStringArray([helper_path, "--input", path, "--output", output_dir])
+	var arguments = PackedStringArray([helper_path, "--input", path, "--output", output_dir, "--json-errors"])
 	var code: int
 	if OS.get_name() == "Windows":
 		var launcher_args = PackedStringArray(["-3"])
@@ -572,7 +572,11 @@ func _convert_document(slides: Array, errors: Array[String], directory: String, 
 			errors.append("В файле «%s» не найдено слайдов." % path.get_file())
 	else:
 		var lines = str(output[0]).strip_edges().split("\n", false) if not output.is_empty() else PackedStringArray()
-		var reason = lines[lines.size() - 1].strip_edges().left(180) if not lines.is_empty() else ""
+		var reason: String = lines[-1].strip_edges() if not lines.is_empty() else ""
+		if reason.begins_with('"'):
+			var decoded: Variant = JSON.parse_string(reason)
+			reason = decoded if decoded is String else ""
+		reason = reason.left(180)
 		if reason.is_empty():
 			reason = "Проверь, что доступны Python и локальные средства конвертации."
 		errors.append("Не удалось открыть «%s». %s" % [path.get_file(), reason])
