@@ -109,7 +109,11 @@ failure stops further provider calls until the operator restarts the backend.
   a PNG on a marked enlarged slide for voice, on a marked or explicitly
   referenced active slide for text, and on a teacher-requested slide question
   via `/slide`. The image travels with the voice turn, without a separate
-  analysis request. Outside slide mode, `request_kind: "student_question"`
+  analysis request. If the pupil says the pointer is invisible on an imported
+  image, the server can ask the cloud model to inspect that image once at
+  higher detail. This check can replace speech only. On the built-in diagrams
+  the client supplies the name of the marked part from eight fixed labels.
+  Outside slide mode, `request_kind: "student_question"`
   asks the selected pupil for a question.
 - Typed dialogue, slide analysis and private coaching use Responses.
   A hint returns `clue` and `words`. A review returns `praise`, `example`,

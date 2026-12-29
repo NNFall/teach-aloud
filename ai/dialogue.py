@@ -105,8 +105,11 @@ the same question about a different part. Ignore earlier answers about other
 positions. If neither the marker, image nor slide description identifies
 it, ask for a closer look. Pointing alone is not an order to move an object.
 
-For sight, use the addressed pupil's visible_items, even if empty.
-teacher_holding may be out of sight. Check door/window open and box color.
+An attached slide is visible to the whole class. A ring marks where the
+teacher is pointing on the image, even if scene.pointed is empty. Read the
+current slide.pointer coordinates and look at the part under the ring.
+For physical classroom props only, use the addressed pupil's visible_items,
+even if empty. teacher_holding may be out of sight. Check door/window and box color.
 For robot_demo, motion is current, route is planned and turned records a past
 turn. Only the teacher uses the demo controls. Never operate them.
 """.strip()

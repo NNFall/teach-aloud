@@ -191,6 +191,27 @@ class ClassroomTests(unittest.TestCase):
             result = turn_result({"speech": "Please show me."}, "What am I pointing at?", scene)
             self.assertEqual(result["speech"], "Please show me.")
 
+    def test_second_look_runs_only_for_a_missed_image_marker_and_cannot_take_actions(self):
+        class VisionAPI:
+            def __init__(self):
+                self.calls = []
+
+            def structured_response(self, name, instructions, schema, user_text, image, detail):
+                self.calls.append((name, image, detail))
+                return {"speech": "It's a wheel.", "actions": [OPEN]}
+
+        api = VisionAPI()
+        scene = classroom(slide={"active": True, "pointer": [39, 67]}, pointed="", showing=False)
+        lesson = Lesson(api)
+        utterance = "Leo, what am I pointing at?"
+        for text, picture, expected in (("I can't see it.", None, "I can't see it."),
+                                        ("It's a motor.", b"png", "It's a motor."),
+                                        ("I don’t see your marker.", b"png", "It's a wheel.")):
+            result = lesson.voice_result(({"speech": text, "actions": []}, utterance, False),
+                                         scene, picture, time.monotonic())
+            self.assertEqual((result["speech"], result["actions"]), (expected, []))
+        self.assertEqual(api.calls, [("pupil_reply", b"png", "high")])
+
     def test_demo_whitelist_and_current_facts(self):
         context = classroom(robot_demo={**DEMO, "unused": "data"})
         self.assertEqual(model_context(context)["robot_demo"], DEMO)
