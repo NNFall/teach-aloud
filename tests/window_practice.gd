@@ -139,6 +139,9 @@ func _run() -> void:
 	await _wait_plan("leo")
 	_check(guide.practice_context().completed and not world._window_open, "one pupil can complete the entire replay")
 	game._shortcut(KEY_L)
+	_check(guide._heading.text == "Передай дальше" and guide._mini_turns == 0,
+		"the paired practice starts fresh after the window lesson")
+	game._shortcut(KEY_L)
 	_check(not guide.practice_context().mini and guide._step == guide.Step.GREET, "L cycles back to the first lesson")
 	game._shutdown_voice()
 	print("QA_RESULT failures=%d checks=%d" % [failures, checks])

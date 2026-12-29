@@ -44,6 +44,7 @@ var _reach_contact := Vector3.INF
 var _reach_size := Vector3.ONE * 0.10
 var _reach_basis := Basis.IDENTITY
 var _setting_down: bool = false
+var _handoff := false
 var _carried_contact := Vector3.INF
 var _carried_size := Vector3.ONE * 0.10
 var _carried_basis := Basis.IDENTITY
@@ -62,6 +63,12 @@ var _point: float = 0.0
 var _speaking: bool = false
 var _speech_start := -10.0
 var _speech_blend := 0.0
+var _volunteer_start := -10.0
+var _listening_since := -10.0
+var _listening_until := -10.0
+var _listening_to := ""
+var _chest_yaw := 0.0
+var _listen_blend := 0.0
 var _head_velocity := Vector3.ZERO
 var _have_focus: bool = false
 var _focus := Vector3.ZERO
@@ -143,6 +150,50 @@ func look_at_point(point: Vector3) -> void:
 	_focus = point
 
 
+func can_follow_prop() -> bool:
+	return _time >= _point_until and not is_walking() and _reach_target == 0.0
+
+
+func attend_lesson(classmates: Dictionary, display: Vector3, teacher: Vector3) -> bool:
+	# Explicit instructions, the item being shown, and work in progress
+	# are handled first by Students. This only directs an idle pupil.
+	if _speaking or _time < _hand_until:
+		look_at_point(teacher)
+		return true
+	for id: String in classmates:
+		var peer = classmates[id]
+		if peer == self:
+			continue
+		# Wait until the palm is visible above the desk. A request to
+		# speak gets a glance, but only a real reply prompts a nod.
+		var offers: bool = peer._hand > 0.45 and peer._time - peer._volunteer_start < 1.25
+		var replying: bool = peer._speaking and peer._time - peer._speech_start >= 0.08
+		if not replying and not offers:
+			continue
+		if replying and (_listening_to != id or _time >= _listening_until):
+			_listening_since = _time
+		_listening_to = id if replying else ""
+		_listening_until = _time + 0.23
+		_watch_lesson(peer.eyes_transform().origin)
+		return true
+	if _time < _listening_until:
+		return true
+	if display.is_finite():
+		_watch_lesson(display)
+		return true
+	return false
+
+
+func _watch_lesson(point: Vector3) -> void:
+	look_at_point(point)
+	# In the aisle, turn on the spot for a speaker behind the shoulder.
+	# Never redirect a route, a loaded pair of hands, or a seated pupil.
+	if is_standing() and not is_walking() and not has_payload and _reach == 0.0:
+		var offset := to_local(point)
+		if absf(atan2(offset.x, offset.z)) > 1.43:
+			face_point(point)
+
+
 func clear_focus() -> void:
 	_have_focus = false
 	_have_facing = false
@@ -170,11 +221,14 @@ func set_reaching(active: bool, height: float = 0.85) -> void:
 		_reach_height = height
 
 
-func set_reach_contact(point: Vector3, size: Vector3, object_basis: Basis, placing: bool = false) -> void:
+func set_reach_contact(
+	point: Vector3, size: Vector3, object_basis: Basis, placing: bool = false, handoff: bool = false
+) -> void:
 	_reach_contact = point
 	_reach_size = size
 	_reach_basis = object_basis
 	_setting_down = placing
+	_handoff = handoff
 
 
 func set_payload_frame(size: Vector3, heading: float, fresh: bool) -> void:
@@ -206,6 +260,8 @@ func track_payload(point: Vector3, size: Vector3, object_basis: Basis = Basis.ID
 
 
 func raise_hand(seconds: float = 3.2) -> void:
+	if _time >= _hand_until:
+		_volunteer_start = _time
 	_hand_until = maxf(_hand_until, _time + seconds)
 
 
@@ -358,7 +414,10 @@ func _animate(delta: float) -> void:
 		var toward := Vector2(local.x, local.z)
 		if toward.length_squared() > 0.01:
 			want_reach *= smoothstep(0.25, 0.91, toward.normalized().y)
-	_reach_progress = move_toward(_reach_progress, want_reach, delta * (3.85 if want_reach > 0.0 else 4.0))
+	var return_speed := 3.1 if _handoff else 4.0
+	_reach_progress = move_toward(_reach_progress, want_reach, delta * (3.85 if want_reach > 0.0 else return_speed))
+	if _reach_progress == 0.0 and _reach_target == 0.0:
+		_handoff = false
 	_reach = smoothstep(0.0, 1.0, _reach_progress)
 	_sit = move_toward(_sit, 1.0 if _seated else 0.0, delta * CHAIR_SPEED)
 	var crouch := clampf((0.72 - (_reach_height - global_position.y)) * 1.58, 0.0, 1.0) * _reach
@@ -401,12 +460,16 @@ func _animate(delta: float) -> void:
 		sway, bob - advance * 0.21 - seat_lowering - crouch * 0.27, advance)
 	_model.position.y -= _feet.fit_hips(delta)
 	_feet.apply(rotation.y)
-	var seated_sway := sin(_time * 1.07) * seat_blend * 0.029
+	var seated_sway := sin(_time * 1.07) * seat_blend * 0.015
 	var reach_lean := 0.22
 	if _reach_contact.is_finite() and _reach > 0.001:
 		var extension := to_local(_reach_contact).z
 		reach_lean += clampf((extension - 0.28) * 0.94, 0.0, 0.27)
 	reach_lean = lerpf(reach_lean, 0.10 if _setting_down else 0.23, upright_reach)
+	if _handoff:
+		# Two heads approach the same point. A small part needs far less
+		# waist flexion than reaching across a desk for an identical part.
+		reach_lean = lerpf(0.15, reach_lean, large_load)
 	var torso_pitch := (0.044 if has_payload else 0.092) * _stride + _reach * reach_lean + crouch * 0.53 + seat_transition * 0.31
 	var torso_turn := clampf(_turn_speed * (0.015 if has_payload else 0.024), -0.11, 0.11)
 	var reach: Vector2 = _feet.reach
@@ -415,16 +478,23 @@ func _animate(delta: float) -> void:
 	var work := maxf(_reach, 1.0 if has_payload else 0.0)
 	var at_rest := (1.0 - _stride) * (1.0 - work)
 	var rest_sway := sin(_time * 1.58) * 0.012 * at_rest
-	var response := at_rest * (_speech_blend * 0.033 + hand * 0.026)
-	_joint("Body", Vector3(torso_pitch + response, counter_turn + torso_turn,
-		torso_roll + rest_sway + seated_sway - hand * 0.043))
+	var attentive := at_rest * (1.0 - seat_transition)
+	var listening := _time < _listening_until and not _speaking
+	_listen_blend = lerpf(_listen_blend, float(listening), 1.0 - exp(-8.0 * delta))
+	var twist := _follow_gaze(delta, attentive)
+	var breath := sin(_time * (1.65 if pupil_id == "leo" else 1.47)) * 0.009
+	var response: float = attentive * (breath + _speech_blend * (0.058 + 0.027 * _face.emphasis)
+		+ hand * 0.035 + _listen_blend * 0.038)
+	_joint("Body", Vector3(torso_pitch + response, counter_turn + torso_turn + twist,
+		torso_roll + rest_sway + seated_sway - hand * 0.043 - twist * 0.071))
 
 	var work_upper := lerpf(-0.88, -1.04 + crouch * 0.79, _reach)
 	var work_elbow := lerpf(-0.92, -0.31 + crouch * 0.28, _reach)
 	var balance := torso_turn * 0.7
 	var seat_arms := -0.27 * seat_transition - 0.13 * seat_blend
-	var left_swing := reach.x * 0.37 + balance + seat_arms
-	var right_swing := reach.y * 0.37 - balance + seat_arms
+	# Keep the lower arm on the near side of the desk as the shoulders turn.
+	var left_swing := reach.x * 0.37 + balance + seat_arms - minf(twist, 0.0) * seat_blend * 0.95
+	var right_swing := reach.y * 0.37 - balance + seat_arms + maxf(twist, 0.0) * seat_blend * 0.95
 	_joint("ArmL", Vector3(lerpf(left_swing, work_upper, work), 0, lerpf(0.048, -0.08, work)))
 	var arm_right := lerpf(lerpf(right_swing, work_upper, work), -1.38, point)
 	_joint("ArmR", Vector3(lerpf(arm_right, -2.52, hand), 0, lerpf(lerpf(-0.048, 0.08, work), -0.19, hand)))
@@ -437,6 +507,7 @@ func _animate(delta: float) -> void:
 	_joint("HandL", Vector3(reach.x * (1.0 - work) * 0.07, -palm_turn, 0))
 	_joint("HandR", Vector3(reach.y * (1.0 - work) * 0.07, palm_turn * (1.0 - hand),
 		sin(_time * 7.0) * hand * 0.09))
+	_raise_beside_desk(hand, seat_blend * (1.0 - work) * (1.0 - point))
 	_carry_turn = minf(1.0, _carry_turn + delta / 0.30)
 	_carry_heading = lerp_angle(_carry_from_heading, _carry_target_heading, smoothstep(0.0, 1.0, _carry_turn))
 	_update_grip()
@@ -444,7 +515,8 @@ func _animate(delta: float) -> void:
 		pose_updated.emit(delta)
 	if _have_focus and point > 0.0 and not has_payload:
 		_point_at_focus(point * (1.0 - hand) * (1.0 - work))
-	_fit_hands(1.0 if has_payload else smoothstep(0.10, 0.86, _reach))
+	var contact := _reach if _handoff else smoothstep(0.10, 0.86, _reach)
+	_fit_hands(1.0 if has_payload else contact)
 	var chin_guard := large_load if has_payload else upright_reach * _reach
 	var attention := _attention_point()
 	_aim_head(delta, chin_guard, attention)
@@ -458,6 +530,20 @@ func _joint(tag: String, offset: Vector3) -> void:
 		node.rotation = rest + offset
 
 
+func _follow_gaze(delta: float, available: float) -> float:
+	# The eyes lead, followed by the head and then the shoulders. Do not
+	# rotate the character root: seated feet and the aisle exit stay fixed.
+	var target := 0.0
+	if _have_focus and not is_walking() and (_seated or absf(_yaw_velocity) < 0.05):
+		var offset := global_basis.inverse() * (_focus - occupancy_position())
+		var yaw := atan2(offset.x, offset.z)
+		var visible := 1.0 - smoothstep(1.76, 2.58, absf(yaw))
+		target = clampf(yaw * 0.34, -0.54, 0.54) * visible
+	var follow := (target - _chest_yaw) * (1.0 - exp(-5.0 * delta))
+	_chest_yaw += clampf(follow, -delta * 1.65, delta * 1.65)
+	return _chest_yaw * available
+
+
 func _point_at_focus(weight: float) -> void:
 	var arm := _pivots.get("ArmR") as Node3D
 	var elbow := _pivots.get("ElbowR") as Node3D
@@ -469,6 +555,22 @@ func _point_at_focus(weight: float) -> void:
 	var arm_span := (elbow.position.length() + hand.position.length()) * 0.96
 	LIMB.solve(arm, elbow, hand.position, arm.global_position + toward * arm_span,
 		global_basis * Vector3(-0.45, -1.0, 0.0), weight * visible)
+
+
+func _raise_beside_desk(hand: float, seated: float) -> void:
+	# Swing the elbow out beside the chair first. The ordinary forward
+	# arc of a standing volunteer would take the palm through the desk.
+	var weight := seated * smoothstep(0.0, 0.18, hand) * (1.0 - smoothstep(0.60, 1.0, hand))
+	if weight <= 0.001:
+		return
+	var arm := _pivots.get("ArmR") as Node3D
+	var elbow := _pivots.get("ElbowR") as Node3D
+	var wrist := _pivots.get("HandR") as Node3D
+	if arm == null or elbow == null or wrist == null:
+		return
+	var lift := Vector3(-0.26 - sin(PI * hand) * 0.11, lerpf(0.62, 1.16, hand), 0.056)
+	LIMB.solve(arm, elbow, wrist.position, occupancy_position() + global_basis * lift,
+		global_basis * Vector3(-0.76, -0.75, -0.43), weight)
 
 
 func _attention_point() -> Vector3:
@@ -512,10 +614,12 @@ func _aim_head(delta: float, upright_reach: float, attention: Vector3) -> void:
 	var talking := _time - _speech_start
 	var nod := smoothstep(0.02, 0.16, talking) * (1.0 - smoothstep(0.16, 0.41, talking))
 	var accent: float = _speech_blend * (0.016 * sin(talking * 5.2) + 0.080 * nod + 0.046 * _face.emphasis)
+	var heard := _time - _listening_since
+	var acknowledge := smoothstep(0.39, 0.60, heard) * (1.0 - smoothstep(0.60, 0.89, heard))
 	var listen := clampf((_curiosity_until - _time) * 1.85, 0.0, 1.0)
 	var relaxed := (1.0 - _stride) * (1.0 - upright_reach)
-	wanted.x += accent * relaxed
-	wanted.z += (_speech_blend * 0.031 + listen * 0.065) * relaxed * (-1.0 if pupil_id == "max" else 1.0)
+	wanted.x += (accent + acknowledge * _listen_blend * 0.083) * relaxed
+	wanted.z += (_speech_blend * 0.031 + listen * 0.065 + _listen_blend * 0.038) * relaxed * (-1.0 if pupil_id == "max" else 1.0)
 	# Limit head speed in the room as well as relative to the shoulders.
 	# The turn can already contribute most of the allowed angular speed.
 	var correction := ((wanted - head.rotation) * 11.0).limit_length(4.5)
@@ -535,7 +639,7 @@ func _animate_face(delta: float, attention: Vector3) -> void:
 		var visible := smoothstep(-0.70, 0.12, toward.z)
 		gaze = Vector2(toward.x * 0.010, toward.y * 0.006) * visible
 	var curiosity := clampf((_curiosity_until - _time) * 2.0, 0.0, 1.0)
-	var expression := maxf(curiosity, _speech_blend * 0.52 + _hand * 0.26)
+	var expression := maxf(curiosity, _speech_blend * 0.52 + _hand * 0.26 + _listen_blend * 0.42)
 	_face.tick(delta, _time, gaze, expression)
 
 

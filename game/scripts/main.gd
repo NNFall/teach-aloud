@@ -30,6 +30,7 @@ var course_map
 var classroom_audio
 var window_station
 var robot_demo
+var workstations := preload("res://scripts/workstations.gd").new()
 var slide_view
 var floor_requests := preload("res://scripts/floor_requests.gd").new()
 
@@ -130,11 +131,14 @@ func _ready() -> void:
 	course_map.setup()
 	course_map.dismissed.connect(_close_course_map)
 	course_map.selected.connect(_select_course)
+	course_map.scene_selected.connect(_select_scene)
 	course_map.review_requested.connect(_select_course.bind(-1))
 	robot_demo = preload("res://scripts/robot_demo.gd").new()
 	robot_demo.name = "RobotDemo"
 	add_child(robot_demo)
 	robot_demo.setup(self)
+	add_child(workstations)
+	workstations.setup(self)
 	robot_demo.broadcast_requested.connect(_broadcast)
 	session.robot_demo = robot_demo
 	floor_requests.setup(self)
@@ -146,8 +150,12 @@ func _ready() -> void:
 	slide_view.step_requested.connect(_slide_step)
 	slide_view.close_requested.connect(_toggle_slide_view)
 	slide_view.target_picked.connect(_mark_slide)
-	if "--robot" in OS.get_cmdline_user_args():
+	if "--assembly" in OS.get_cmdline_user_args():
+		_open_assembly.call_deferred()
+	elif "--robot" in OS.get_cmdline_user_args():
 		_toggle_demo.call_deferred()
+	elif "--scenes" in OS.get_cmdline_user_args():
+		open_course_map.call_deferred(true)
 	elif "--lessons" in OS.get_cmdline_user_args():
 		open_course_map.call_deferred()
 	if not _test_mode:
@@ -159,6 +167,12 @@ func _ready() -> void:
 	_sync_mouse()
 
 
+func _open_assembly() -> void:
+	_toggle_demo()
+	if _in_demo():
+		robot_demo.assembly.toggle()
+
+
 func _process(delta: float) -> void:
 	if not _ready_for_play:
 		return
@@ -166,6 +180,9 @@ func _process(delta: float) -> void:
 	if _quick_help and ui._current_page == "pause":
 		_set_menu(false)
 	interaction.tick(delta, _playing())
+	workstations.set_driver(robot_demo.assembly.driver)
+	students.showing = interaction.showing
+	students.lesson_target = slides.board_focus(world.target_position("board")) if robot_demo.projecting or slides.active else Vector3.INF
 	session.tick()
 	floor_requests.tick(delta)
 	ui.set_teaching_mode(player.seated, robot_demo.projecting, slides.active)
@@ -187,10 +204,10 @@ func _process(delta: float) -> void:
 	var thinking: bool = session.thinking()
 	var status := [session.active_student, cloud_confirmed,
 		session.busy(), voice.recording, interaction.label(world.held_by("teacher")),
-		_voice_status(cloud_confirmed), not speaker.is_empty(), voice.is_replay(), speaker, thinking]
+		_voice_status(cloud_confirmed), not speaker.is_empty(), voice.is_replay(), speaker, thinking, cloud_confirmed and voice.can_record]
 	if status != _last_status:
 		_last_status = status
-		ui.set_status(status[0], status[1], status[2], status[3], status[4], status[5], status[6], status[7], status[8], status[9])
+		ui.set_status(status[0], status[1], status[2], status[3], status[4], status[5], status[6], status[7], status[8], status[9], status[10])
 	ui.update_student_markers(player.camera, students.actors)
 	var listening: Array = session.listening_state()
 	if listening != _last_listening:
@@ -242,6 +259,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				ui.close_text()
 			elif is_instance_valid(slide_view) and slide_view.visible:
 				_toggle_slide_view()
+			elif _in_demo() and robot_demo.assembly.active:
+				robot_demo.assembly.toggle()
 			elif _in_demo():
 				_toggle_demo()
 			else:
@@ -328,6 +347,8 @@ func _toggle_slide_view() -> void:
 
 
 func _toggle_demo() -> void:
+	if robot_demo.assembly.busy():
+		return
 	if world.held_by("teacher") != "":
 		ui.notify("Сначала положи предмет на стол.")
 		return
@@ -340,6 +361,8 @@ func _toggle_demo() -> void:
 
 
 func _broadcast() -> void:
+	if robot_demo.assembly.busy():
+		return
 	if _in_demo():
 		if not guide._can_change_practice():
 			return
@@ -354,6 +377,8 @@ func _broadcast() -> void:
 func _leave_broadcast() -> bool:
 	if not robot_demo.projecting:
 		return true
+	if robot_demo.assembly.busy():
+		return false
 	if not guide._can_change_practice():
 		return false
 	robot_demo.end_broadcast()
@@ -383,6 +408,8 @@ func _shortcut(code: int) -> bool:
 		_broadcast()
 		return true
 	if robot_demo.projecting and not _in_demo():
+		if robot_demo.assembly.active and code in [KEY_1, KEY_2, KEY_3, KEY_4, KEY_UP, KEY_V, KEY_BACKSPACE]:
+			return robot_demo.key(code)
 		if code in [KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_V]:
 			return robot_demo.key(code)
 		if code in [KEY_BRACKETLEFT, KEY_BRACKETRIGHT, KEY_G, KEY_N, KEY_L, KEY_I, KEY_PAGEUP, KEY_PAGEDOWN]:
@@ -455,7 +482,7 @@ func _shortcut(code: int) -> bool:
 	return true
 
 
-func open_course_map() -> void:
+func open_course_map(show_scenes: bool = false) -> void:
 	if not _ready_for_play or _import_dialog or ui.is_editing() or course_map.visible:
 		return
 	if not guide._can_change_practice():
@@ -465,7 +492,12 @@ func open_course_map() -> void:
 		_set_menu(false)
 	interaction.set_showing(false)
 	ui.set_course_visible(true)
-	course_map.present(guide.course.map_data())
+	var data: Dictionary = guide.course.map_data()
+	data.scene = guide.scene_progress()
+	data.assembled = robot_demo.assembly.installed.size()
+	course_map.present(data)
+	if show_scenes:
+		course_map._show_scenes(true)
 	_sync_mouse()
 
 
@@ -477,6 +509,23 @@ func _close_course_map() -> void:
 
 func _select_course(index: int) -> void:
 	if course_map.visible and guide.start_course(index):
+		_close_course_map()
+
+
+func _select_scene(index: int) -> void:
+	if not course_map.visible or index < 0 or index > LESSON_GUIDE.MINI_LESSONS.size():
+		return
+	if index == LESSON_GUIDE.MINI_LESSONS.size():
+		if world.held_by("teacher") != "":
+			_close_course_map()
+			ui.notify("Для сборки сначала положи предмет на стол.")
+			return
+		_close_course_map()
+		if robot_demo.run.state != "ready":
+			robot_demo.run.reset()
+			robot_demo.table.refresh(robot_demo.run, 1.0, false)
+		_open_assembly()
+	elif guide.start_scene(index + 1):
 		_close_course_map()
 
 
@@ -524,6 +573,8 @@ func _command(action: String) -> void:
 			session.toggle_reply_text()
 		"course":
 			open_course_map()
+		"scenes":
+			open_course_map(true)
 		"history":
 			ui.show_history(session.history.duplicate(true), session.lesson_attempts())
 		"mic_start":

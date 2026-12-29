@@ -21,6 +21,7 @@ var _advice: RichTextLabel
 var _has_result := false
 var _has_changes := false
 var _layout_width := 0.0
+var _compact := false
 var _word_pattern := RegEx.new()
 var _joiners := RegEx.new()
 
@@ -142,12 +143,21 @@ func _update_card() -> void:
 		hide()
 		return
 	var viewport := get_viewport_rect().size
+	var bench := ui.get_node_or_null("Experiment") as Control
+	var at_bench := bench != null and bench.is_visible_in_tree()
 	var width := clampf(roundf(viewport.x * 0.205), 212.0, 264.0)
-	if width != _layout_width:
+	if at_bench:
+		width = bench.size.x
+	var compact := at_bench and viewport.y < 640.0
+	if width != _layout_width or compact != _compact:
+		_compact = compact
 		_measure(width)
 		_layout_width = width
 	var guide := _guide_bounds(ui)
 	var obstacles := _obstacles(ui, coach, viewport, guide)
+	if at_bench:
+		_place_at_bench(bench.get_global_rect(), viewport, obstacles)
+		return
 	var safe_area := Rect2(Vector2(MARGIN, 78.0), Vector2(viewport.x - 2.0 * MARGIN, viewport.y - 78.0 - BOTTOM_INSET))
 	var card_size := _card.size
 	var left := guide.position.x if guide.has_area() else MARGIN
@@ -162,8 +172,30 @@ func _update_card() -> void:
 		Vector2(right, minf(below, lower)),
 		Vector2(right, 168.0),
 	]
+	_place(positions, safe_area, obstacles)
+
+
+func _place_at_bench(experiment: Rect2, viewport: Vector2, obstacles: Array[Rect2]) -> void:
+	# The camera already reserves the left column. Use its free space
+	# down to the actual shortcuts, even in a short window.
+	obstacles.append(experiment.grow(6.0))
+	for control: Control in [_game.ui._hints_center, _game.ui._prompt_center]:
+		if control.is_visible_in_tree() and control.get_child_count():
+			obstacles.append(control.get_child(0).get_global_rect().grow(5.0))
+	var safe_area := Rect2(Vector2.ZERO, viewport).grow(-MARGIN)
+	var positions: Array[Vector2] = [Vector2(experiment.position.x, experiment.end.y + GAP)]
+	# Keep the fallback above the right-hand goal and the tray. During
+	# installation the outer wheel can travel through this corner too.
+	var demo = _game.robot_demo
+	if not demo.active or (not demo.assembly.busy() and not demo._inspect and demo._blend == 0.0):
+		var top: float = _game.ui._top_panel.get_global_rect().position.y
+		positions.append(Vector2(viewport.x - experiment.end.x, top))
+	_place(positions, safe_area, obstacles)
+
+
+func _place(positions: Array[Vector2], safe_area: Rect2, obstacles: Array[Rect2]) -> void:
 	for origin: Vector2 in positions:
-		var candidate := Rect2(origin.round(), card_size)
+		var candidate := Rect2(origin.round(), _card.size)
 		if _fits(candidate, safe_area, obstacles):
 			_card.position = candidate.position
 			show()
@@ -215,13 +247,18 @@ func _fits(candidate: Rect2, safe_area: Rect2, obstacles: Array[Rect2]) -> bool:
 
 func _measure(width: float) -> void:
 	_check.position.x = width - PADDING - _check.size.x
-	var y := 29.0
+	# Keep two readable lines per row above the finish in a 540px view.
+	_original.add_theme_font_size_override("normal_font_size", 14 if _compact else 15)
+	_correction.add_theme_font_size_override("normal_font_size", 14 if _compact else 15)
+	_advice.add_theme_font_size_override("normal_font_size", 12 if _compact else 13)
+	var y := 25.0 if _compact else 29.0
+	var lines := 41.0 if _compact else 47.0
 	var body_width := width - 2.0 * PADDING
-	y = _fit_row(_original, y, body_width, 47.0)
+	y = _fit_row(_original, y, body_width, lines)
 	if _has_changes:
-		y = _fit_row(_correction, y + 3.0, body_width, 47.0)
+		y = _fit_row(_correction, y + 3.0, body_width, lines)
 		if _advice.visible:
-			y = _fit_row(_advice, y + 5.0, body_width, 39.0)
+			y = _fit_row(_advice, y + 5.0, body_width, 35.0 if _compact else 39.0)
 	_card.size = Vector2(width, y + PADDING)
 
 

@@ -1,6 +1,7 @@
 extends Control
 
 enum Step { GREET, PRESENT, ASK, ANSWER, BOX, CUBE, EXPLAIN, FREE }
+enum TalkMode { VOICE, TEXT, DISABLED, NO_CONNECTION }
 
 const PAPER := Color(0.985, 0.975, 0.935, 0.98)
 const INK := Color(0.12, 0.22, 0.19)
@@ -9,12 +10,13 @@ const GREEN := Color(0.14, 0.40, 0.30)
 const LINE := Color(0.83, 0.86, 0.78)
 const SPEAK := "Пробел — держать и говорить.\nEnter — написать."
 const COURSE_LEXICON = preload("res://scripts/course_lexicon.gd")
+const RELAY = preload("res://scripts/relay_lesson.gd")
 
 const STEPS := [
 	["Поздоровайся", "Скажи пару слов по-английски всему классу.", SPEAK],
 	["Открой презентацию", "Посмотри, с чего начинается урок.", "P — включить слайды."],
 	["Вопрос ученика", "Послушай вопрос по слайду.", "Tab — выбрать ученика.\nQ — попросить его задать вопрос."],
-	["Ответь своими словами", "Достаточно одной фразы по-английски.", "Пробел / Enter — ответ.\nJ — повтор. K — текст. H — подсказка."],
+	["Ответь своими словами", "Достаточно одной фразы по-английски.", "J — повтор. K — текст. H — подсказка."],
 	["Дай поручение", "Попроси перенести синюю коробку на учительский стол. Дождись результата.", SPEAK],
 	["Покажи кубик", "Кубик лежит на парте. Возьми его и повернись к ученикам.", "E — взять. Зажми ПКМ, чтобы показать."],
 	["Объясни предмет", "Скажи, что это за предмет или как им пользоваться.", SPEAK],
@@ -58,10 +60,21 @@ const MINI_LESSONS := [
 			["Пора закрыть окно", "Попроси ученика закрыть окно."],
 		],
 	},
+	{
+		"title": "Передай дальше",
+		"topic": "relay",
+		"lesson": "Попроси одного ученика передать синюю коробку другому. Узнай, у кого она, и попроси поставить её на твой стол.",
+		"prompts": [
+			["Из рук в руки", "Попроси одного ученика передать синюю коробку другому."],
+			["У кого коробка?", "Спроси, у кого теперь синяя коробка. Выслушай ответ."],
+			["На твой стол", "Попроси того, кто получил коробку, поставить её на твой стол."],
+		],
+	},
 ]
 
 var course = preload("res://scripts/course.gd").new()
 var _game
+var _talk_mode := TalkMode.TEXT
 var _step := Step.GREET
 var _completed: Array[bool] = [false, false, false, false, false, false, false]
 var _collapsed := false
@@ -78,6 +91,7 @@ var _cube_explained := false
 var _previous_cube_turn: Tween
 var _window_actor := ""
 var _window_blocked := false
+var _relay: RELAY
 var _practice_id := 0
 var _practice_turns: Array[Dictionary] = []
 var _recent_turns: Array[Dictionary] = []
@@ -86,7 +100,6 @@ var _word_offset := 0
 var _words: Array[String] = []
 var _exposed_words: Array[String] = []
 var _words_used: Dictionary = {}
-var _word_separators := RegEx.new()
 var _card: PanelContainer
 var _badge: PanelContainer
 var _heading: Label
@@ -102,16 +115,17 @@ var _bold: FontVariation
 
 func setup(game: Node) -> void:
 	_game = game
+	_talk_mode = _current_talk_mode()
 	course.setup(not game._test_mode, game.session._practice_pool)
 	_game.ui.practice_dictionary_loaded.connect(import_course_words)
 	name = "FirstLessonGuide"
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	_practice_id = Time.get_ticks_usec()
-	_word_separators.compile("[^a-z0-9]+")
 	_build()
 	_game.session.turn_recorded.connect(_turn_recorded)
 	_game.session.pupil_action_finished.connect(_pupil_action_finished)
+	_game.students.handed_over.connect(_handed_over)
 	_game.interaction.event_happened.connect(_interaction_event)
 	get_viewport().size_changed.connect(_resize)
 	_resize()
@@ -205,6 +219,28 @@ func _course_change(advanced: bool) -> void:
 		_render_course()
 
 
+func _current_talk_mode() -> TalkMode:
+	var ui = _game.ui
+	if ui._options.ai and ui._recognition_ready:
+		return TalkMode.VOICE
+	# Only the isolated test runner has a local text interpreter.
+	if _game._test_mode or (ui._options.ai and ui._connected):
+		return TalkMode.TEXT
+	return TalkMode.NO_CONNECTION if ui._options.ai else TalkMode.DISABLED
+
+
+func _talk_controls(compact := false) -> String:
+	match _talk_mode:
+		TalkMode.VOICE:
+			return "Пробел / Enter" if compact else SPEAK
+		TalkMode.DISABLED:
+			return "Esc → Настройки звука и ИИ. Включи ИИ для разговора."
+		TalkMode.NO_CONNECTION:
+			return "Для разговора нужна связь с ИИ."
+		_:
+			return "Enter — написать."
+
+
 func _render_course() -> void:
 	var task: Dictionary = course.target()
 	var finished: bool = course.finished()
@@ -216,7 +252,7 @@ func _render_course() -> void:
 	_word_report.hide()
 	_controls.show()
 	_footer.text = "M  Карта     V  Слово     H  Подсказка\nG  Свернуть     L  Свободные сценки"
-	var tip := "Пробел — говорить. Enter — текст."
+	var tip := _talk_controls()
 	if finished:
 		var result := "С подсказкой" if course.assisted else "Самостоятельно"
 		if repeating:
@@ -243,7 +279,7 @@ func _render_course() -> void:
 		elif not course.message.is_empty():
 			tip = course.message
 		elif course.step > 0:
-			tip = "✓ " + course.last_label + "  ·  Пробел / Enter"
+			tip = "✓ " + course.last_label + "  ·  " + _talk_controls(true)
 	_controls.text = tip
 	for i in _segments.size():
 		var bar := _segments[i]
@@ -276,10 +312,7 @@ func next_step() -> void:
 		_game.ui.notify("M — карта занятий. На карте шаги засчитываются по твоей фразе.")
 		return
 	if _lesson_index != 0:
-		var limit := _mini_prompts().size() if _practice_finished() else _mini_prompts().size() - 1
-		if _box_scene():
-			limit = _mini_turns
-		if _mini_step >= limit:
+		if _mini_step >= _mini_preview_limit():
 			if not _practice_finished():
 				_mini_step = _mini_turns
 				_render()
@@ -292,19 +325,37 @@ func next_step() -> void:
 
 
 func cycle_lesson() -> void:
-	if not _can_change_practice():
-		return
+	start_scene((_lesson_index + 1) % (MINI_LESSONS.size() + 1))
+
+
+func start_scene(index: int) -> bool:
+	if index < 0 or index > MINI_LESSONS.size() or not _can_change_practice():
+		return false
+	if index > 0 and index == _lesson_index and not course.active() and not _practice_finished():
+		_mini_step = _mini_turns
+		_reveal_card()
+		return true
 	course.leave()
-	_lesson_index = (_lesson_index + 1) % (MINI_LESSONS.size() + 1)
+	_lesson_index = index
 	_step = Step.GREET
 	_completed.fill(false)
 	_question_actor = ""
 	_word_offset = 0
 	_reset_practice()
 	_reveal_card()
+	return true
+
+
+func scene_progress() -> Dictionary:
+	if course.active() or _lesson_index == 0:
+		return {}
+	return {"index": _lesson_index, "steps": _mini_turns, "completed": _practice_finished()}
 
 
 func _can_change_practice() -> bool:
+	if is_instance_valid(_game.robot_demo) and _game.robot_demo.assembly.busy():
+		_game.ui.notify("Дождись установки детали.")
+		return false
 	if _game.voice.recording or _game.voice.busy or _game.voice.playing_speech() or _game.session.busy() or not _game.session._replies.is_empty() or not _game.session._plans.is_empty():
 		_game.ui.notify("Дождись конца текущей реплики или действия.")
 		return false
@@ -328,6 +379,7 @@ func _reset_practice() -> void:
 	_previous_cube_turn = null
 	_window_actor = ""
 	_window_blocked = false
+	_relay = RELAY.new(_game) if _lesson_index != 0 and MINI_LESSONS[_lesson_index - 1].topic == "relay" else null
 	_practice_id = Time.get_ticks_usec()
 	_practice_turns.clear()
 	_recent_turns.clear()
@@ -395,6 +447,13 @@ func _mini_prompts() -> Array:
 	return MINI_LESSONS[_lesson_index - 1]["prompts"]
 
 
+func _mini_preview_limit() -> int:
+	# The next instruction depends on who actually carried or received the box.
+	if _box_scene() or _relay != null:
+		return _mini_turns
+	return _mini_prompts().size() if _practice_finished() else _mini_prompts().size() - 1
+
+
 func _box_scene() -> bool:
 	return _lesson_index != 0 and MINI_LESSONS[_lesson_index - 1].topic == "box"
 
@@ -405,6 +464,22 @@ func _cube_scene() -> bool:
 
 func _window_scene() -> bool:
 	return _lesson_index != 0 and MINI_LESSONS[_lesson_index - 1].topic == "window"
+
+
+func _handed_over(sender: String, target: String, item: String) -> void:
+	if _relay == null or _game.session.in_demo() or _mini_turns != 0:
+		return
+	if _relay.handoff(sender, target, item):
+		_complete_mini_step()
+
+
+func _refresh_relay() -> void:
+	if _mini_step != _mini_turns or _practice_finished():
+		return
+	var message := _relay.prompt(_mini_turns)
+	if _body.text != message:
+		_body.text = message
+		_fit_card()
 
 
 func _window_ready(opened: bool) -> bool:
@@ -620,6 +695,10 @@ func _process(delta: float) -> void:
 		visible = false
 		return
 	visible = not (get_tree().paused or _game.slides.enlarged or _game.ui.is_menu() or _game.ui.is_editing() or _game._import_dialog)
+	var mode := _current_talk_mode()
+	if mode != _talk_mode:
+		_talk_mode = mode
+		_render()
 	if course.active():
 		if not course.finished() and not course.target().get("scene_action", {}).is_empty():
 			_box_poll -= delta
@@ -628,11 +707,13 @@ func _process(delta: float) -> void:
 				_render_course()
 		return
 	if _lesson_index != 0:
-		if (_box_scene() and _mini_turns == 0) or ((_cube_scene() or _window_scene()) and not _practice_finished()):
+		if (_box_scene() and _mini_turns == 0) or ((_cube_scene() or _window_scene() or _relay != null) and not _practice_finished()):
 			_box_poll -= delta
 			if _box_poll <= 0.0:
 				_box_poll = 0.2
-				if _window_scene():
+				if _relay != null:
+					_refresh_relay()
+				elif _window_scene():
 					_refresh_window()
 				elif _cube_scene():
 					_refresh_mini_cube()
@@ -680,7 +761,17 @@ func _turn_recorded(row: Dictionary) -> void:
 			course.note_scene_clarification(actor, text)
 		return
 	if _lesson_index != 0:
-		if _window_scene() and not finished:
+		if _relay != null and not finished:
+			if accepted_teacher:
+				_mini_step = _mini_turns
+				_relay.teacher(_mini_turns, actor, text, _mini_turns == 2 and _box_on_teacher_desk())
+				_render()
+			elif role == "student":
+				if _relay.reply(actor, text, str(row.get("mode", ""))):
+					_complete_mini_step()
+				else:
+					_refresh_relay()
+		elif _window_scene() and not finished:
 			if accepted_teacher:
 				_window_turn(actor, text)
 			elif role == "student":
@@ -729,10 +820,9 @@ func _add_turn(turns: Array[Dictionary], row: Dictionary) -> void:
 func _count_words(text: String) -> void:
 	if _words.is_empty():
 		return
-	var phrase := " " + _word_separators.sub(text.to_lower(), " ", true) + " "
+	# Count the same word forms that exposed_practice_word marks as assisted.
 	for word in _words:
-		var normalized := _word_separators.sub(word.to_lower(), " ", true).strip_edges()
-		if not normalized.is_empty() and (" " + normalized + " ") in phrase:
+		if COURSE_LEXICON.matches(text, word):
 			_words_used[word] = true
 	_render_words()
 
@@ -749,6 +839,12 @@ func _pupil_action_finished(actor: String, action: Dictionary, success: bool) ->
 			# Opening an already open window counts as a no-op, not a second action.
 			var performed := success and bool(action.get("changed", false))
 			_course_change(course.scene_action_result(actor, action, performed, _course_scene_state(required)))
+		return
+	if _relay != null and not _practice_finished():
+		if _relay.action_finished(actor, action, success) and _mini_turns == 2 and _box_on_teacher_desk():
+			_complete_mini_step()
+		else:
+			_refresh_relay()
 		return
 	if _window_scene() and not _practice_finished():
 		_window_action(actor, action, success)
@@ -771,6 +867,10 @@ func _interaction_event(event: Dictionary) -> void:
 	if course.active():
 		if event.get("object") in ["cube", "blue_box"] and not course.finished():
 			_course_change(course.interaction(event))
+		return
+	if _relay != null and event.get("object") == "blue_box" and event.get("ok", false) and event.get("verb") in ["take", "place", "give"]:
+		_relay.clear_pending()
+		_refresh_relay()
 		return
 	if _window_scene() and event.get("object") == "window" and event.get("verb") == "toggle" and event.get("ok", false):
 		_window_actor = ""
@@ -953,15 +1053,21 @@ func _render_mini_lesson() -> void:
 	var prompts := _mini_prompts()
 	var finished := _mini_step >= prompts.size()
 	_heading.text = MINI_LESSONS[_lesson_index - 1]["title"]
-	var unit := "Шаги" if _box_scene() or _cube_scene() or _window_scene() else "Реплики"
+	var unit := "Шаги" if _box_scene() or _cube_scene() or _window_scene() or _relay != null else "Реплики"
 	_progress.text = "%s %d / %d" % [unit, _mini_turns, prompts.size()]
 	_title.text = "Сценка окончена" if finished else prompts[_mini_step][0]
 	_body.text = "Попробуй спросить ученика о другом предмете." if finished else prompts[_mini_step][1]
-	_controls.text = "B — разобрать реплики." if finished else SPEAK
+	_controls.text = "B — разобрать реплики." if finished else _talk_controls()
 	if _mini_step < _mini_turns:
 		_controls.text = "✓ Выполнено.  ] — дальше."
 	elif _mini_step > _mini_turns:
 		_controls.text = "Просмотр.  [ — к текущему шагу."
+	elif _relay != null:
+		if finished:
+			_body.text = "Оба ученика справились. Синяя коробка на твоём столе."
+		else:
+			_controls.text = "Tab — сменить ученика.\n" + _talk_controls()
+			_refresh_relay()
 	elif _box_scene():
 		if _mini_turns == 1:
 			var pupil := "Лео" if _box_carrier == "leo" else "Макса"
@@ -997,7 +1103,7 @@ func _render_words() -> void:
 
 func _render_footer() -> void:
 	var navigation := "G  Свернуть    [  Назад    ]  Дальше"
-	if _lesson_index != 0 and not _practice_finished() and ((_box_scene() and _mini_step == _mini_turns) or _mini_step == _mini_prompts().size() - 1):
+	if _lesson_index != 0 and not _practice_finished() and _mini_step >= _mini_preview_limit():
 		navigation = "G  Свернуть" if _mini_step == 0 else "G  Свернуть    [  Назад"
 	if _practice_finished() and (_lesson_index == 0 or _mini_step >= _mini_prompts().size()):
 		navigation = "G  Свернуть    [  К шагам"
@@ -1018,12 +1124,15 @@ func _refresh_instruction() -> void:
 	else:
 		text = STEPS[_step][1]
 		keys = STEPS[_step][2]
+		if keys == SPEAK:
+			keys = _talk_controls()
 	match _step:
 		Step.ASK:
 			if _game.slides.picture() == null:
 				text = "Показ выключен. Включи слайды снова, чтобы ученик задал вопрос по картинке."
 				keys = "P — включить презентацию."
 		Step.ANSWER:
+			keys = _talk_controls(true) + "\n" + keys
 			match _question_actor:
 				"leo": text = "Ответь Лео одной фразой по-английски."
 				"max": text = "Ответь Максу одной фразой по-английски."

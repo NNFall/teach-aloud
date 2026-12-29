@@ -107,6 +107,7 @@ var _shortcut_row: HBoxContainer
 var _talk_hint: Label
 var _presenter := false
 var _demo := false
+var _assembly := false
 var _seated := false
 var _projecting := false
 var _presenting := false
@@ -119,6 +120,7 @@ var _listening_panel: PanelContainer
 var _repeat_button: Button
 var _reply_text_button: Button
 var _text_panel: PanelContainer
+var _text_heading: Label
 var _text_input: LineEdit
 var _menu_overlay: Control
 var _pages: Dictionary = {}
@@ -163,6 +165,7 @@ var _options: Dictionary = {
 var _actor: String = "leo"
 var _speaker: String = ""
 var _connected: bool = false
+var _recognition_ready := false
 var _busy: bool = false
 var _thinking: bool = false
 var _speaking: bool = false
@@ -659,6 +662,8 @@ func _fill_shortcuts() -> void:
 	var shortcuts: Array
 	if _presenter:
 		shortcuts = [["← →", "листать"], ["Q", "вопрос по слайду"]]
+	elif _assembly:
+		shortcuts = [["1–4", "деталь"], ["E", "поставить / снять"]] if _demo else [["Z", "к деталям"], ["P", "завершить показ"]]
 	elif _demo:
 		shortcuts = [["↑", "пуск / пауза"], ["← →", "маршрут"]]
 	elif _projecting:
@@ -669,11 +674,10 @@ func _fill_shortcuts() -> void:
 		shortcuts = [["WASD", "ходить"], ["← →", "листать"] if _presenting else ["M", "карта"]]
 	if _presenting and not _presenter and not _demo and not _projecting:
 		shortcuts.append(["X", "увеличить"])
-	shortcuts.append_array([
-		["Enter", "текст"],
-		["Пробел", ""],
-		["Esc", "выйти" if _demo or _presenter else "пауза"],
-	])
+	var escape := "выйти" if _demo or _presenter else "пауза"
+	if _assembly and _demo:
+		escape = "к полигону"
+	shortcuts.append_array([["Enter", "текст"], ["Пробел", ""], ["Esc", escape]])
 	for shortcut in shortcuts:
 		var pair := HBoxContainer.new()
 		pair.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -703,6 +707,12 @@ func _fit_shortcuts(width: float) -> void:
 	if _shortcut_row.get_theme_constant("separation") != gap:
 		_shortcut_row.add_theme_constant_override("separation", gap)
 	_talk_hint.text = "говорить" if compact or (_projecting and not _demo) else "удерживать и говорить"
+	_refresh_talk_hint()
+
+
+func _refresh_talk_hint() -> void:
+	# Muting pupil speech does not disable recognition of the teacher.
+	_talk_hint.get_parent().visible = _recording or (_options.ai and _recognition_ready)
 
 
 func set_teaching_mode(seated: bool, projecting: bool, presenting: bool) -> void:
@@ -719,12 +729,18 @@ func set_presenter(enabled: bool) -> void:
 	if _presenter == enabled:
 		return
 	_presenter = enabled
-	# The slide adjusts its height around the input field and visible captions.
-	_text_panel.offset_top = -112 if enabled else -218
-	_text_panel.offset_bottom = -26 if enabled else -132
+	_position_text_entry()
 	_fill_shortcuts()
 	_fit_hud_text()
 	_update_bottom_hint()
+	_refresh_status()
+
+
+func set_assembly(enabled: bool) -> void:
+	if _assembly == enabled:
+		return
+	_assembly = enabled
+	_fill_shortcuts()
 	_refresh_status()
 
 
@@ -732,6 +748,7 @@ func set_demo(active: bool) -> void:
 	if _demo == active:
 		return
 	_demo = active
+	_position_text_entry()
 	if active:
 		for entry: Dictionary in _student_markers.values():
 			entry.panel.hide()
@@ -799,6 +816,12 @@ func _build_listening(controls: HBoxContainer) -> void:
 	_listening_panel.hide()
 
 
+func _position_text_entry() -> void:
+	# Keep numbered parts and the slide above the field while typing.
+	_text_panel.offset_top = -112 if _demo or _presenter else -218
+	_text_panel.offset_bottom = -26 if _demo or _presenter else -132
+
+
 func _build_text_entry() -> void:
 	_text_panel = _hud_panel(14, 12)
 	_root.add_child(_text_panel)
@@ -806,13 +829,13 @@ func _build_text_entry() -> void:
 	_text_panel.anchor_right = 0.78
 	_text_panel.anchor_top = 1.0
 	_text_panel.anchor_bottom = 1.0
-	_text_panel.offset_top = -218
-	_text_panel.offset_bottom = -132
+	_position_text_entry()
 	_text_panel.visible = false
 	var box = VBoxContainer.new()
 	box.add_theme_constant_override("separation", 5)
 	_text_panel.add_child(box)
-	box.add_child(_strong_label("Твоя реплика   ·   Enter отправить   ·   Esc закрыть", 13, MINT))
+	_text_heading = _strong_label("", 13, MINT)
+	box.add_child(_text_heading)
 	_text_input = LineEdit.new()
 	_text_input.placeholder_text = "Напиши фразу на английском"
 	_text_input.custom_minimum_size.y = 39
@@ -884,6 +907,7 @@ func _build_menu() -> void:
 	pause.add_child(lesson_menu)
 	_emit_button(lesson_menu, "Продолжить урок", "resume", true)
 	_emit_button(lesson_menu, "Карта занятий    M", "course")
+	_emit_button(lesson_menu, "Сценки", "scenes")
 	_emit_button(lesson_menu, "Полигон робота", "robot_demo")
 	var settings = _button("Настройки звука и ИИ")
 	pause.add_child(settings)
@@ -1106,12 +1130,12 @@ func _build_controls_page(stack: Control) -> void:
 		tabs.add_child(button)
 		_controls_tabs[id] = button
 		var section := VBoxContainer.new()
-		section.add_theme_constant_override("separation", 4)
+		section.add_theme_constant_override("separation", 2 if id == "robot" else 4)
 		page.add_child(section)
 		_controls_sections[id] = section
 		var tip := _label(topic.tip, 14, MUTED)
 		tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		tip.custom_minimum_size.y = 48
+		tip.custom_minimum_size.y = 24 if id == "robot" else 48
 		tip.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		section.add_child(tip)
 		for row: Array in topic.rows:
@@ -1161,8 +1185,8 @@ const CONTROLS := {
 			["J / K", "Послушай ответ ещё раз (J). Покажи или скрой текст (K)."],
 			["H / B", "Запроси подсказку (H) или разбор занятия (B)."],
 			["V", "Открой слова для тренировки. Это считается подсказкой."],
-			["M / N", "Открой карту занятий (M). После урока продолжи курс (N)."],
-			["G / L", "Сверни карточку задания (G) или смени сценарий (L)."],
+			["M / N", "M — карта. M → L — сценки с картинками. N — дальше по курсу."],
+			["G / L", "G — сверни задание. L — переходи к следующей сценке."],
 			["[ / ]", "В свободном уроке перейди на шаг назад или вперёд."],
 		],
 	},
@@ -1184,14 +1208,16 @@ const CONTROLS := {
 	},
 	"robot": {
 		"title": "Робот",
-		"tip": "Освободи руки и открой полигон. Для первого опыта вставь батарею, выбери маршрут и запусти робота. На столе можно нажимать кнопки мышью.",
+		"tip": "Освободи руки. Выбери деталь щелчком. Второй щелчок снимает выбор.",
 		"rows": [
 			["Z / Esc", "Открой полигон из класса (Z) или вернись обратно (Esc)."],
-			["E", "До старта вставь батарею или вынь её."],
+			["X", "Открой сборку на старте. X или Esc — обратно к полигону."],
+			["1–4 / ЛКМ", "Выбери деталь. Попроси ученика поставить её или нажми E."],
+			["E", "Поставь или сними деталь. На полигоне — батарею."],
 			["1 / 2 / 3", "Выбери путь налево, прямо или направо."],
 			["← →", "Смени маршрут или щёлкни мышью по цветной цели."],
 			["↓", "Выбери скорость до старта."],
-			["↑", "Запусти робота, поставь на паузу или продолжи опыт."],
+			["↑", "Пуск с четырьмя деталями, пауза или продолжение опыта."],
 			["R", "Верни робота на старт, чтобы изменить опыт."],
 			["C", "Переключись между крупным планом и видом сверху."],
 			["P", "Покажи опыт на доске. В классе нажми P для завершения."],
@@ -1393,12 +1419,14 @@ func _recording_caption() -> void:
 
 
 func _needs_voice_setup() -> bool:
-	return not _recording and (not _options.ai or _voice_state == "no_connection")
+	return not _recording and (not _options.ai or (not _connected and _voice_state != "waiting"))
 
 
 func _refresh_status() -> void:
 	if not is_instance_valid(_status_label):
 		return
+	_refresh_talk_hint()
+	_text_heading.text = "Выбран %s   ·   Enter отправить   ·   Esc закрыть" % _actor_name(_actor)
 	if _recording:
 		_status_label.text = "Слушаю"
 	elif _speaking:
@@ -1430,26 +1458,39 @@ func _refresh_status() -> void:
 	elif not ai:
 		_connection_label.text = "ИИ выключен"
 		_status_dot.tint = Color(0.51, 0.57, 0.51, 1.0)
+	elif _voice_state == "disabled" and not _connected:
+		_connection_label.text = "ИИ не готов"
+		_status_dot.tint = AMBER
+		can_try = false
+	elif _connected and not _recognition_ready:
+		_connection_label.text = "Только текст"
+		_status_dot.tint = AMBER
+		can_try = false
 	elif _voice_state == "disabled":
 		_connection_label.text = "Озвучка выключена"
 		_status_dot.tint = Color(0.51, 0.57, 0.51, 1.0)
-	elif _voice_state == "ready" and _connected:
-		_connection_label.text = "Голос готов"
+	elif _recognition_ready:
+		_connection_label.text = "Голос готов" if _voice_state == "ready" else "Ответы текстом"
 		_status_dot.tint = Color(0.10, 0.47, 0.34, 1.0)
 	elif _voice_state == "waiting":
 		_connection_label.text = "Проверяю голос…"
 		_status_dot.tint = AMBER
+		can_try = false
 	elif _voice_state == "no_connection":
 		_connection_label.text = "Нет связи"
 		_status_dot.tint = Color(0.66, 0.23, 0.16, 1.0)
 	else:
-		_connection_label.text = "Голос недоступен"
+		_connection_label.text = "ИИ недоступен"
 		_status_dot.tint = AMBER
 		can_try = false
 	if _offline_label.visible:
 		_offline_label.text = _connection_label.text
-		if _presenter:
+		if _editing:
+			_connection_label.text = "Esc · Закрыть ввод"
+		elif _presenter:
 			_connection_label.text = "Проверь сеть" if ai else "Включи в меню"
+		elif _demo and _assembly:
+			_connection_label.text = "Esc · К полигону"
 		else:
 			_connection_label.text = "Esc · В класс" if _demo else "C · Курсор"
 	if not ai:
@@ -1460,7 +1501,7 @@ func _refresh_status() -> void:
 		_settings_intro.text = "Звук, связь и управление."
 	_status_dot.queue_redraw()
 	_status_label.add_theme_color_override("font_color", _status_dot.tint if _recording else PAPER)
-	_refresh_mic_button(setup_needed, can_try)
+	_refresh_mic_button(setup_needed, can_try or setup_needed)
 
 
 func _refresh_mic_button(setup_needed: bool, can_try: bool) -> void:
@@ -1471,8 +1512,13 @@ func _refresh_mic_button(setup_needed: bool, can_try: bool) -> void:
 		_mic_button.text = "Помощь" if _demo else "Настройки"
 		_mic_button.tooltip_text = ("Вернись в класс по Esc. Затем нажми Esc и выбери «Настройки звука и ИИ»."
 			if _demo else "Открыть настройки звука и ИИ. Через меню — Esc → Настройки звука и ИИ.")
-		if _presenter:
+		if _demo and _assembly:
+			_mic_button.tooltip_text = "Esc — к полигону, ещё раз — в класс. Затем Esc → Настройки звука и ИИ."
+		elif _presenter:
 			_mic_button.tooltip_text = "Закрыть увеличенный слайд и открыть настройки звука и ИИ."
+	elif not can_try:
+		_mic_button.text = "Микрофон"
+		_mic_button.tooltip_text = "Голосовой ввод пока недоступен."
 	else:
 		_mic_button.text = "Отпусти, когда\nзакончишь" if _recording else "Говорить"
 		_mic_button.tooltip_text = "Удерживай Пробел или кнопку микрофона, пока говоришь. Отпусти, когда закончишь."
@@ -1542,6 +1588,7 @@ func begin_text() -> void:
 		return
 	_editing = true
 	_text_panel.visible = true
+	_refresh_status()
 	_update_bottom_hint()
 	_refresh_listening()
 	_text_input.clear()
@@ -1554,6 +1601,7 @@ func close_text() -> void:
 	_editing = false
 	_text_input.release_focus()
 	_text_panel.visible = false
+	_refresh_status()
 	_update_bottom_hint()
 	_refresh_listening()
 	option.emit("editing", false)
@@ -1630,12 +1678,13 @@ func _hide_toast_after(generation: int, seconds: float) -> void:
 
 func set_status(actor: String, connected: bool, busy: bool, recording: bool, held: String,
 		voice_state: String = "unavailable", speaking: bool = false, replaying: bool = false,
-		speaker: String = "", thinking: bool = false) -> void:
+		speaker: String = "", thinking: bool = false, recognition_ready: bool = true) -> void:
 	if _actor != actor:
 		_show_names_until = Time.get_ticks_msec() + 4000
 	_actor = actor
 	_speaker = speaker if speaking and not recording else ""
 	_connected = connected
+	_recognition_ready = connected and recognition_ready
 	_busy = busy
 	_thinking = thinking
 	_speaking = speaking

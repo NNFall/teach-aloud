@@ -11,6 +11,7 @@ const WORDS_FILE := "user://practice-words.json"
 const PRACTICE_TOPICS := {
 	"hello": ["today", "question", "answer", "try", "first", "greet", "start", "ready", "name"],
 	"box": ["pick up", "cardboard box", "corner", "tool", "first", "bring", "put", "desk", "box", "move"],
+	"relay": ["pass", "give", "hold", "box", "put", "desk", "pick up", "hand"],
 	"window": ["window", "open", "close", "cold", "warm", "air", "room", "temperature"],
 	"cube": ["turn", "colourful", "try", "mean", "first", "hold", "show", "side", "colour", "color"],
 	"lesson": ["question", "answer", "first", "tool", "try", "turn", "pick up", "corner", "today"],
@@ -261,6 +262,13 @@ func set_demo_context(entering: bool) -> void:
 		practice_started.emit()
 
 
+func clear_references() -> void:
+	# A wheel clarification does not apply to a direction on the track.
+	_clarifications.clear()
+	_last_teacher_event.clear()
+	_has_hint = false
+
+
 func begin_practice() -> void:
 	ui.hide_speech()
 	# Keep saved attempts and the last recording available for recap and replay.
@@ -387,6 +395,7 @@ func get_context() -> Dictionary:
 		cue = practice_guide.course_cue()
 	var context := {
 		"active_student": active_student,
+		"pupil_handoff": true,
 		"practice_words": _practice_words.duplicate() if cue.is_empty() else [],
 		"practice_goal": cue,
 		"items": world.describe_items(), "targets": world.describe_targets(), "students": actors,
@@ -399,7 +408,13 @@ func get_context() -> Dictionary:
 	if is_instance_valid(window_station):
 		context["room_air"] = window_station.facts()
 	if in_demo():
-		context["robot_demo"] = robot_demo.scene_facts()
+		if assembling():
+			context["robot_assembly"] = robot_demo.assembly.facts()
+			context["pointed"] = ""
+			context["showing"] = false
+			context["selected"] = "robot_lab"
+		else:
+			context["robot_demo"] = robot_demo.scene_facts()
 		context["slide"] = {"active": false}
 		if robot_demo.active:
 			context["selected"] = "robot_lab"
@@ -457,6 +472,9 @@ func _send_text(text: String, context: Dictionary, kind: String, image: String =
 
 
 func _accept_input() -> bool:
+	if assembling() and robot_demo.assembly.busy():
+		ui.notify("Дождись установки детали.")
+		return false
 	if not _queued_turn.is_empty() or not _slide_request.is_empty() or voice.recording:
 		ui.notify("Дождитесь ответа на предыдущую реплику.")
 		return false
@@ -465,6 +483,12 @@ func _accept_input() -> bool:
 
 func _called_student(text: String) -> String:
 	var lower := text.to_lower().replace("’", "'").strip_edges()
+	# A bare name can be the recipient of an outstanding handoff, rather
+	# than the pupil who should now speak.
+	var pending: Dictionary = _clarifications.get(active_student, {})
+	var recipient := RegEx.create_from_string("^(?:to )?(?:leo|max)(?:,? please)?[.!?]*$")
+	if recipient.search(lower) != null and str(pending.get("question", "")).to_lower().begins_with("who "):
+		return ""
 	var greeting := RegEx.create_from_string("^(?:(?:hi|hello|hey|please|good (?:morning|afternoon|evening))[, ]+)+")
 	lower = greeting.sub(lower, "")
 	var names := RegEx.create_from_string("^(?:leo|max)(?:\\s*[,]?\\s*(?:and|&)\\s+|,\\s*)(?:leo|max)\\b")
@@ -474,7 +498,7 @@ func _called_student(text: String) -> String:
 	var first := prefix.search(lower)
 	if first != null:
 		var rest := lower.substr(first.get_string(1).length())
-		var narration := RegEx.create_from_string("^\\s+(?:is|was|has|had|wants|says|said|took|opened|closed|holds|told|asked|likes|needs|did|picked|puts|gave|gives|tells|looks|brings|takes)\\b")
+		var narration := RegEx.create_from_string("^\\s+(?:is|was|has|had|wants|says|said|took|opened|closed|holds|told|asked|likes|needs|did|picked|puts|gave|gives|tells|looks|brings|takes|passes|passed|hands|handed|received|got|attached|installed|removed|detached)\\b")
 		if narration.search(rest) == null:
 			return first.get_string(1)
 	var last := RegEx.create_from_string(",\\s*(leo|max)[!?.]*$").search(lower)
@@ -562,7 +586,7 @@ func _needs_reference(request: String, reply: String) -> bool:
 	var prompt := RegEx.create_from_string("\\b(which|where|who|what colou?r|what box|what corner|do you mean)\\b")
 	if prompt.search(ask) == null:
 		return false
-	var intent := RegEx.create_from_string("\\b(get|bring|pick|take|move|put|place|carry|hand|give|pass|turn|look|point|show|set|open|close|go|walk|stand|sit|need|want|this|that|there|one)\\b")
+	var intent := RegEx.create_from_string("\\b(get|bring|pick|take|move|put|place|carry|hand|give|pass|attach|install|fit|add|remove|mount|connect|insert|detach|disconnect|deliver|turn|look|point|show|set|open|close|go|walk|stand|sit|need|want|this|that|there|one)\\b")
 	return intent.search(request.to_lower()) != null
 
 
@@ -592,6 +616,19 @@ func _respond(actor: String, speech: String, actions: Variant, mode: String) -> 
 		_deliver(actor, speech, mode)
 
 
+func assembling() -> bool:
+	return in_demo() and robot_demo.get("assembly") != null and robot_demo.assembly.active
+
+
+func assembly_settled(actor: String, id: String, attached: bool) -> void:
+	var plan: Dictionary = _plans.get(actor, {})
+	if not plan.has("assembling") or plan.assembling != id:
+		return
+	var action: Dictionary = plan.actions[0]
+	var completed: bool = (action.verb == "attach") == attached
+	_finish_plan(actor, completed, "" if completed else "The part isn't in place.")
+
+
 func _validate_actions(actions: Variant) -> bool:
 	if not actions is Array or actions.size() > 4:
 		return false
@@ -604,6 +641,10 @@ func _validate_actions(actions: Variant) -> bool:
 		var verb: String = entry["verb"]
 		var id: String = entry["object"]
 		var target: String = entry["target"]
+		if verb in ["attach", "remove"]:
+			return actions.size() == 1 and target.is_empty() and assembling() and robot_demo.assembly.can_apply(id, verb == "attach")
+		if assembling():
+			return false
 		if verb not in PUPIL_ACTIONS and verb not in SCENE_ACTIONS:
 			return false
 		if (not id.is_empty() and not world.has_target(id)) or (not target.is_empty() and not world.has_target(target)):
@@ -622,6 +663,11 @@ func _continue_plan(actor: String) -> void:
 	var remaining: Array = plan["remaining"]
 	while not remaining.is_empty():
 		var first: Dictionary = remaining[0]
+		if first.verb in ["attach", "remove"]:
+			plan["assembling"] = first.object
+			if not robot_demo.assembly.act(first.object, first.verb == "attach", actor):
+				_finish_plan(actor, false, "That part isn't available.")
+			return
 		if str(first["verb"]) not in SCENE_ACTIONS:
 			var steps: Array = []
 			while not remaining.is_empty() and str(remaining[0]["verb"]) not in SCENE_ACTIONS:
@@ -688,13 +734,15 @@ func _finish_plan(actor: String, success: bool, message: String) -> void:
 		pupil_action_finished.emit(actor, last.duplicate(true), false)
 	if success and plan.get("acknowledged", false):
 		return
-	if success or _test_mode:
+	if success:
 		_deliver(actor, phrase, str(plan["mode"]))
+	elif not message.is_empty():
+		# A physical action can fail *after* a valid cloud response. The
+		# pupil reports it through the same listening / J / K path. This
+		# also keeps an English answer out of the always-visible toast.
+		_deliver(actor, message, "action_feedback")
 	else:
-		var report := "Действие не выполнено."
-		if not message.is_empty():
-			report += " " + message
-		ui.notify(report, 5.0)
+		ui.notify("Не удалось выполнить поручение.", 5.0)
 
 
 func _receive_analysis(data: Dictionary) -> void:

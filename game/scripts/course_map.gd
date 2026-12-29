@@ -3,6 +3,7 @@ extends Control
 signal dismissed
 signal selected(index: int)
 signal review_requested
+signal scene_selected(index: int)
 
 const CHAPTER_SIZE := 3
 const CHAPTERS := 4
@@ -50,6 +51,8 @@ var _review_button: Button
 var _matched: Label
 var _footer: Control
 var _shortcuts: Label
+var _switch: Button
+var _picker := preload("res://scripts/scene_picker.gd").new()
 
 
 func setup() -> void:
@@ -80,12 +83,35 @@ func present(data: Dictionary) -> void:
 	_refresh()
 	show()
 	_layout()
-	_nodes[_choice]["button"].grab_focus()
+	_show_scenes(false)
+
+
+func _show_scenes(enabled: bool) -> void:
+	for control in [_route, _detail, _review, _footer, _progress, _progress_track]:
+		control.visible = not enabled
+	_picker.visible = enabled
+	_heading.text = "Сценки в классе" if enabled else "Карта занятий"
+	_switch.text = "L    Карта занятий" if enabled else "L    Выбрать сценку"
+	if enabled:
+		_picker.enter(_data.get("scene", {}), int(_data.get("assembled", 0)))
+	else:
+		_nodes[_choice]["button"].grab_focus()
 
 
 func handle_key(key: int) -> bool:
 	if not visible:
 		return false
+	if key == KEY_L:
+		_show_scenes(not _picker.visible)
+		return true
+	if key in [KEY_ENTER, KEY_KP_ENTER] and get_viewport().gui_get_focus_owner() == _switch:
+		_show_scenes(not _picker.visible)
+		return true
+	if _picker.visible and key not in [KEY_M, KEY_ESCAPE]:
+		if key in [KEY_ENTER, KEY_KP_ENTER] and get_viewport().gui_get_focus_owner() == _close:
+			dismissed.emit()
+			return true
+		return _picker.navigate(key)
 	var column := _visual_column(_choice)
 	var row := _choice / CHAPTER_SIZE
 	match key:
@@ -145,6 +171,8 @@ func _build() -> void:
 	_close = _button(_shell, "В класс  ×", false)
 	_close.tooltip_text = "Закрыть карту · Esc / M"
 	_close.pressed.connect(func() -> void: dismissed.emit())
+	_switch = _button(_shell, "L    Выбрать сценку", false)
+	_switch.pressed.connect(func() -> void: _show_scenes(not _picker.visible))
 	_header_rule = ColorRect.new()
 	_header_rule.color = RULE
 	_header_rule.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -199,6 +227,10 @@ func _build() -> void:
 	_legend("Текущее", Color("b57d3d"), 115)
 	_legend("Закрыто", TRACK, 219)
 	_shortcuts = _label(_footer, "← ↑ ↓ →  Выбрать     Enter  Подтвердить", 13, MUTED)
+	_shell.add_child(_picker)
+	_picker.setup(self)
+	_picker.chosen.connect(scene_selected.emit)
+	_picker.hide()
 	_shortcuts.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 
 
@@ -240,6 +272,9 @@ func _layout() -> void:
 	_box(_shell, (size.x - width) / 2, (size.y - height) / 2, width, height)
 	_heading.add_theme_font_size_override("font_size", 34 if compact else 39)
 	_box(_heading, margin, 13, width / 2, header - 24)
+	_box(_switch, margin + (316 if compact else 371), (header - 44) / 2, 187, 38)
+	_box(_picker, margin, header, width - margin * 2, height - header)
+	_picker.layout(_picker.size.x, _picker.size.y, compact)
 	_box(_close, width - margin - 105, (header - 44) / 2, 105, 38)
 	_box(_progress, width - margin - 294, (header - 52) / 2, 165, 24)
 	_box(_progress_track, _progress.position.x, _progress.position.y + 31, 160, 5)

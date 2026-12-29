@@ -809,6 +809,17 @@ func _conversation(phrase: String, context: Dictionary) -> Dictionary:
 		return _describe_pointed(context)
 	if phrase in ["what are you holding", "what do you have"]:
 		return _describe_holding(context)
+	var box_question := _capture(phrase, "^(who has|who is holding|do you have|are you holding) (?:the )?(blue|red) (?:parts )?(?:box|one)(?: now)?$")
+	if not box_question.is_empty():
+		var holder := _holder_for(context, box_question[2] + "_box")
+		var mine := holder == str(context.get("active_student", "leo"))
+		if not box_question[1].begins_with("who"):
+			return _result("Yes, I have it." if mine else "No, I don't.")
+		if mine:
+			return _result("I have it.")
+		if holder in ACTORS:
+			return _result("%s has it." % holder.capitalize())
+		return _result("You have it." if holder == "teacher" else "No one is holding it.")
 	if phrase in ["what happened", "what is wrong", "what went wrong"]:
 		return _event_reply(context)
 	if phrase.begins_with("what is inside ") or phrase.begins_with("what is in the box") or (phrase.begins_with("what is in ") and phrase.contains("box")):
@@ -1105,7 +1116,7 @@ func _normalize(text: String) -> String:
 	var replacements: Dictionary = {
 		"can't": "cannot", "couldn't": "could not", "wouldn't": "would not", "shouldn't": "should not",
 		"don't": "do not", "doesn't": "does not", "didn't": "did not", "isn't": "is not", "aren't": "are not",
-		"i'm": "i am", "you're": "you are", "we're": "we are", "it's": "it is", "what's": "what is",
+		"i'm": "i am", "you're": "you are", "we're": "we are", "it's": "it is", "what's": "what is", "who's": "who is",
 		"that's": "that is", "there's": "there is", "here's": "here is", "i've": "i have", "we've": "we have",
 	}
 	for contraction: String in replacements.keys():

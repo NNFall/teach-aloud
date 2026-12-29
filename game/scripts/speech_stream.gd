@@ -1,6 +1,8 @@
 extends RefCounted
 
 const BODY_LIMIT: int = 16777216
+const HTTP_CHUNKS_PER_POLL := 8
+const HTTP_READ_BUDGET := 65536
 const PREBUFFER_SECONDS: float = 0.08
 const AUDIO_BUFFER_SECONDS: float = 0.4
 
@@ -61,7 +63,7 @@ func request(url: String, headers: PackedStringArray, body: Dictionary, timeout:
 	_payload = JSON.stringify(body)
 	begin_events(timeout)
 	_http = HTTPClient.new()
-	_http.read_chunk_size = 65536
+	_http.read_chunk_size = HTTP_READ_BUDGET
 	if _http.connect_to_host(endpoint.host, endpoint.port, TLSOptions.client() if endpoint.tls else null) != OK:
 		_fail(HTTPRequest.RESULT_CANT_CONNECT)
 
@@ -103,11 +105,21 @@ func poll() -> void:
 			return
 
 	if status == HTTPClient.STATUS_BODY:
-		var chunk: PackedByteArray = _http.read_response_body_chunk()
-		if not chunk.is_empty():
-			_consume(chunk)
-		if _http != null and (_http.get_status() == HTTPClient.STATUS_CONNECTED or (_content_length >= 0 and _bytes_received >= _content_length)):
-			_finish_body()
+		# A proxy can deliver many short audio chunks together. Catch up
+		# without waiting for more bytes or monopolizing the render frame.
+		var before := _bytes_received
+		for _index in HTTP_CHUNKS_PER_POLL:
+			var chunk := _http.read_response_body_chunk()
+			if not chunk.is_empty():
+				_consume(chunk)
+				if finished:
+					return
+			var next_status := _http.get_status()
+			if next_status == HTTPClient.STATUS_CONNECTED or (_content_length >= 0 and _bytes_received >= _content_length):
+				_finish_body()
+				return
+			if chunk.is_empty() or next_status != HTTPClient.STATUS_BODY or _bytes_received - before >= HTTP_READ_BUDGET:
+				break
 		return
 	if status == HTTPClient.STATUS_CONNECTED and _received_headers:
 		_finish_body()

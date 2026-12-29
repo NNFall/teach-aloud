@@ -153,6 +153,24 @@ func picture() -> Texture2D:
 	return _front_material.albedo_texture if active and _broadcast == null else null
 
 
+# Students look at the same detail on the board, even when the teacher
+# placed the mark on the laptop. Respect the letterboxing on each panel.
+func board_focus(centre: Vector3) -> Vector3:
+	if not active or not pointer_visible() or _broadcast != null or _current_image == null:
+		return centre
+	for surface in _surfaces:
+		var front: MeshInstance3D = surface.front
+		if front.name != &"board_slide":
+			continue
+		var aspect := float(_current_image.get_width()) / maxf(1, _current_image.get_height())
+		var fit := Vector2(minf(1.0, aspect / surface.aspect), minf(1.0, surface.aspect / aspect))
+		var uv := (_pointer - Vector2(.5, .5)) * fit + Vector2(.5, .5)
+		var corners: PackedVector3Array = surface.corners
+		var point := corners[0].lerp(corners[1], uv.x) + (corners[3] - corners[0]) * (1.0 - uv.y)
+		return front.to_global(point)
+	return centre
+
+
 func pointer_visible() -> bool:
 	return _pointer.is_finite() and _pointed_picture != null
 

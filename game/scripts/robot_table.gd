@@ -11,6 +11,8 @@ const KEYS := {
 }
 
 var rover: Node3D
+var parts := preload("res://scripts/bench_parts.gd").new()
+var _console := Node3D.new()
 var _head: Node3D
 var _left: Node3D
 var _right: Node3D
@@ -37,6 +39,7 @@ func build(location: Vector3) -> void:
 	position = location
 	rotation.y = PI
 	_frame()
+	add_child(_console)
 	var surface := PlaneMesh.new()
 	surface.size = Vector2(1.6, 0.91)
 	var material := StandardMaterial3D.new()
@@ -44,13 +47,13 @@ func build(location: Vector3) -> void:
 	material.roughness = 0.87
 	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
 	material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC
-	_mesh(self, surface, material, Vector3(0, 0.004, 0)).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_mesh(_console, surface, material, Vector3(0, 0.004, 0)).cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	for key: String in KEYS:
 		_button(key)
 	for direction: String in ["left", "straight", "right"]:
 		var goal: Vector2 = preload("res://scripts/robot_run.gd").GOALS[direction]
 		var marker := Node3D.new()
-		add_child(marker)
+		_console.add_child(marker)
 		marker.position = Vector3(goal.x, 0.005, goal.y)
 		for index in 4:
 			var dot := _box(marker, "fff4c4", Vector3(.026, .002, .008), Vector3(0, 0, -.125).rotated(Vector3.UP, PI * index / 2.0))
@@ -72,6 +75,8 @@ func build(location: Vector3) -> void:
 	_reflect = _disc(rover, "304550", .013, .009, Vector3(0, .079, .04))
 	_reflect.material_override = _lamp
 	_shadow()
+	add_child(parts)
+	parts.setup(self)
 
 
 func _frame() -> void:
@@ -94,8 +99,8 @@ func _frame() -> void:
 func _button(key: String) -> void:
 	var x: float = KEYS[key][0]
 	var width: float = KEYS[key][1]
-	_slab(self, "0a2731", width + .008, .108, .011, .022, Vector3(x, .01, .35))
-	var plate := _slab(self, "e3ecde", width, .1, .018, .02, Vector3(x, .027, .35))
+	_slab(_console, "0a2731", width + .008, .108, .011, .022, Vector3(x, .01, .35))
+	var plate := _slab(_console, "e3ecde", width, .1, .018, .02, Vector3(x, .027, .35))
 	var caption := Label3D.new()
 	caption.font_size = 70
 	caption.pixel_size = .00055
@@ -113,7 +118,7 @@ func _button(key: String) -> void:
 
 func _cell_rack() -> void:
 	var tray := Node3D.new()
-	add_child(tray)
+	_console.add_child(tray)
 	tray.position = Vector3(-.585, .012, .147)
 	_slab(tray, "0f3441", .288, .133, .014, .022, Vector3.ZERO)
 	_slab(tray, "37797b", .268, .114, .008, .02, Vector3(0, .008, 0))
@@ -189,6 +194,9 @@ func rewind() -> void:
 
 
 func refresh(run, delta: float, animate: bool) -> void:
+	if parts.active:
+		parts.advance(delta)
+		return
 	_time += delta
 	returning = maxf(0.0, returning - delta)
 	var pos := Vector3(run.point.x, .0055, run.point.y)

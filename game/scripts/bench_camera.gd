@@ -24,7 +24,11 @@ func setup(table: Node3D) -> void:
 	lens.far = 4.0
 	add_child(lens)
 	lens.make_current()
-	lens.global_transform = table.global_transform * Transform3D(Basis(Vector3.RIGHT, -PI / 2), Vector3(0, 1.6, 0))
+	_track_view()
+
+
+func _track_view() -> void:
+	lens.global_transform = _table.global_transform * Transform3D(Basis(Vector3.RIGHT, -PI / 2), Vector3(0, 1.6, 0))
 	lens.set_orthogonal(.93, .05, 2.5)
 
 
@@ -33,9 +37,15 @@ func start() -> void:
 	render_target_update_mode = SubViewport.UPDATE_ONCE
 
 
-func frame(run, changing: bool) -> void:
+func frame(run, changing: bool, assembly = null) -> void:
 	# Leave the still image on the GPU between movements.
 	var now := [run.state, run.battery, run.fast, run.route]
+	if assembly != null and assembly.active:
+		assembly.feed(lens)
+		now.append_array([assembly.pointed, assembly.busy(), assembly.installed.size()])
+		changing = changing or assembly.busy()
+	elif lens.projection != Camera3D.PROJECTION_ORTHOGONAL:
+		_track_view()
 	if changing or _last != now or run.state == "running":
 		render_target_update_mode = SubViewport.UPDATE_ONCE
 	_last = now

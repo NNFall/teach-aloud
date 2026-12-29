@@ -71,16 +71,20 @@ func _classroom() -> void:
 func _relay(sender: String, receiver: String, item: String, desk: String) -> void:
 	await _classroom()
 	var recipient = pupils.actors[receiver]
+	var giver = pupils.actors[sender]
+	_check(recipient.is_seated(), "recipient starts at the desk")
 	var result := await _job(sender, [{"verb": "take", "object": item}, {"verb": "give", "target": receiver}])
-	_check(result.ok and recipient.is_seated() and world.held_by(receiver) == item,
-		"%s hands %s to seated %s" % [sender, item, receiver])
-	_check(not pupils._chair_exit_occupied(receiver), "sender clears the recipient's chair")
-	_check(world.box_for(item).position.y >= world.box_for(desk).end.y - 0.004,
-		"received box stays above the desktop")
+	_check(result.ok and recipient.is_standing() and world.held_by(receiver) == item and world.held_by(sender).is_empty(),
+		"%s hands %s to %s after they rise from their chair" % [sender, item, receiver])
+	_check(giver.is_facing(recipient.global_position) and recipient.is_facing(giver.global_position)
+		and _distance(giver.global_position, recipient.global_position) <= STUDENTS.GIVE_REACH,
+		"pupils meet face to face, within reach")
+	_check(not pupils._chair_exit_occupied(receiver), "sender leaves the recipient free to move")
+	_check(not world.box_for(item).intersects(world.box_for(desk)), "received box clears the desktop")
 	teacher.position = world.read_vector(world.layout.seat)
 	result = await _job(receiver, [{"verb": "give", "object": item, "target": "teacher"}])
 	_check(result.ok and world.held_by("teacher") == item and recipient.is_standing(),
-		"recipient can get up and deliver to a seated teacher")
+		"recipient can continue straight to the seated teacher")
 	await _return_both()
 
 

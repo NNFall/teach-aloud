@@ -23,6 +23,8 @@ var _title: Label
 var _burst := 0.0
 var _holding_frame := false
 var _after_reply := 0.0
+var assembly := preload("res://scripts/robot_assembly.gd").new()
+var _assembly_button: Button
 var run := RUN.new()
 var table := TABLE.new()
 var camera := Camera3D.new()
@@ -65,6 +67,7 @@ func setup(game: Node) -> void:
 	camera.look_at(table.to_global(Vector3(0, 0, .068)))
 	camera.current = false
 	_create_card()
+	assembly.setup(self)
 	get_viewport().size_changed.connect(_resize)
 	_resize()
 	_game.session.turn_recorded.connect(_record)
@@ -89,11 +92,15 @@ func focus(enabled: bool) -> void:
 		_inspect = false
 		_blend = 0.0
 		_frame_camera(0.0)
+		if assembly.active:
+			assembly.frame(0.0, false)
 		camera.make_current()
 		_sync()
 	else:
 		if not projecting:
 			pause_motion()
+			assembly.close()
+		assembly.put_away()
 		_game.player.camera.make_current()
 		table.highlight("")
 		table.refresh(run, maxf(.2, table.returning), false)
@@ -127,6 +134,7 @@ func end_broadcast() -> void:
 		return
 	pause_motion()
 	projecting = false
+	assembly.close()
 	_game.slides.broadcast(null)
 	_document_camera.stop()
 	if not active:
@@ -149,6 +157,8 @@ func _process(delta: float) -> void:
 	_card.visible = not _game.ui.is_editing() and not _game.ui.is_menu() and not _game.course_map.visible and not _game._import_dialog
 	# Hold the actual moment in view. Pausing the motor would turn the lamp
 	# amber and invalidate a question about the green lamp in mid-run.
+	if assembly.active and (not _game._in_focus or _game.ui.is_menu() or _game._import_dialog):
+		delta = 0.0
 	_after_reply = maxf(0.0, _after_reply - delta)
 	_holding_frame = run.state == "running" and (_discussing() or _after_reply > 0.0)
 	if not _holding_frame and _game._in_focus and not _game.ui.is_menu() and not _game._import_dialog:
@@ -159,11 +169,15 @@ func _process(delta: float) -> void:
 	_sync()
 	if projecting:
 		_burst = maxf(0, _burst - delta)
-		_document_camera.frame(run, _burst > 0.0 or table.returning > 0.0 or active)
+		_document_camera.frame(run, _burst > 0.0 or table.returning > 0.0 or active, assembly)
 	if not active:
 		table.refresh(run, delta, false)
 		return
 	_frame_camera(delta)
+	assembly.frame(delta, can_point)
+	if assembly.active:
+		table.refresh(run, delta, true)
+		return
 	var mouse := get_viewport().get_mouse_position() if can_point and _blend == 0.0 else Vector2(-1, -1)
 	if mouse != _cached_mouse:
 		_cached_mouse = mouse
@@ -180,7 +194,9 @@ func _discussing() -> bool:
 
 
 func click(screen_position: Vector2) -> void:
-	if _inspect:
+	if assembly.active:
+		assembly.click(screen_position)
+	elif _inspect:
 		_change_view()
 	elif _blend == 0.0:
 		var here := camera.unproject_position(table.rover.to_global(Vector3(0, .05, 0)))
@@ -192,6 +208,9 @@ func click(screen_position: Vector2) -> void:
 
 
 func _change_view() -> void:
+	if assembly.active:
+		assembly.edit()
+		return
 	if _game.ui.is_editing() or not active:
 		return
 	_inspect = not _inspect
@@ -225,6 +244,11 @@ func _frame_camera(delta: float) -> void:
 
 
 func key(code: int) -> bool:
+	if code == KEY_X:
+		assembly.toggle()
+		return true
+	if assembly.active:
+		return assembly.key(code)
 	match code:
 		KEY_C: _change_view()
 		KEY_1: control("left")
@@ -236,20 +260,26 @@ func key(code: int) -> bool:
 		KEY_UP: control("start")
 		KEY_DOWN: control("speed")
 		KEY_R: control("reset")
-		KEY_V:
-			_shown = not _shown
-			if _shown:
-				for word: String in WORDS[_phase()]:
-					if word not in _revealed:
-						_revealed.append(word)
-				_game.session.mark_hint_used()
-			_sync()
+		KEY_V: reveal_words()
 		_: return false
 	return true
 
 
+func reveal_words() -> void:
+	_shown = not _shown
+	if _shown:
+		var words: Array = assembly.words() if assembly.active else WORDS[_phase()]
+		for phrase: String in words:
+			for word: String in phrase.split(" "):
+				# A two-word hint can be used one word at a time.
+				if word not in _revealed:
+					_revealed.append(word)
+		_game.session.mark_hint_used()
+	_sync()
+
+
 func control(action: String) -> void:
-	if action.is_empty() or table.returning > 0.0:
+	if assembly.active or action.is_empty() or table.returning > 0.0:
 		return
 	if _discussing():
 		_game.ui.notify("Продолжим опыт после реплики.")
@@ -301,6 +331,8 @@ func _phase() -> String:
 
 
 func cue() -> String:
+	if assembly.active:
+		return assembly.cue()
 	match _phase():
 		"power": return "Спроси, чего не хватает роботу для старта."
 		"route": return "Спроси, куда поедет робот."
@@ -310,6 +342,8 @@ func cue() -> String:
 
 
 func practice_question() -> String:
+	if assembly.active:
+		return assembly.question()
 	match _phase():
 		"power": return "What does it need?"
 		"route": return "Which way will it go?"
@@ -321,7 +355,8 @@ func practice_question() -> String:
 func practice_context() -> Dictionary:
 	var description := "Опыт с колёсным роботом. Состояние %s, маршрут %s, лампа %s." % [run.state, run.route, run.lamp()]
 	return {
-		"lesson": description, "prompt": cue(), "words": WORDS[_phase()].duplicate(),
+		"lesson": assembly.describe() if assembly.active else description, "prompt": cue(),
+		"words": assembly.words() if assembly.active else WORDS[_phase()].duplicate(),
 		"turns": _turns.duplicate(true), "recent_turns": _turns.duplicate(true),
 		"id": _trial, "run_id": _trial, "mini": true, "completed": false, "hidden_words": not _shown,
 	}
@@ -352,13 +387,21 @@ func _record(row: Dictionary) -> void:
 
 
 func _sync() -> void:
-	var next := [run.battery, run.state, run.route, run.fast, _shown, _count, active, projecting, _holding_frame]
+	var next := [run.battery, run.state, run.route, run.fast, _shown, _count, active, projecting, _holding_frame,
+		assembly.active, assembly.pointed, assembly.busy(), assembly.installed.size(), assembly.driver]
 	if next == _last:
 		return
 	if not _last.is_empty() and _last[1] != run.state:
 		_shown = false
 		next[4] = false
 	_last = next
+	if assembly.active:
+		assembly.sync_card()
+		return
+	_view_button.disabled = false
+	_view_button.text = "C    Весь полигон" if _inspect else "C    Крупный план"
+	_assembly_button.visible = active and run.state == "ready"
+	_assembly_button.text = "X    Собрать робота"
 	_state.text = "На финише" if run.state == "finished" else LAMP_RU[run.lamp()]
 	if _holding_frame:
 		_state.text = "Стоп-кадр"
@@ -447,10 +490,20 @@ func _create_card() -> void:
 		_view_button.add_theme_color_override("font_" + ("" if variant == "normal" else variant + "_") + "color", Color("125543"))
 	_view_button.pressed.connect(_change_view)
 	stack.add_child(_view_button)
+	_assembly_button = _view_button.duplicate(0)
+	_assembly_button.pressed.connect(_assembly_clicked)
+	stack.add_child(_assembly_button)
 	_project = _view_button.duplicate(0)
 	_project.pressed.connect(broadcast_requested.emit)
 	stack.add_child(_project)
 	_exit = _label(stack, "Esc   Вернуться в класс", 14, "51685d")
+
+
+func _assembly_clicked() -> void:
+	if assembly.active and assembly.ready():
+		assembly.test_drive()
+	else:
+		assembly.toggle()
 
 
 func _label(parent: Control, title: String, size: int, color: String, bold := false) -> Label:
@@ -483,7 +536,12 @@ func _resize() -> void:
 		return
 	var width := clampf(viewport.x * .198, 208, 248)
 	var compact := viewport.y < 640
-	_stack.add_theme_constant_override("separation", 4 if compact else 9)
+	_stack.add_theme_constant_override("separation", 3 if compact else 9)
+	for button in [_assembly_button, _view_button, _project]:
+		button.custom_minimum_size.y = 28 if compact else 36
+		button.add_theme_font_size_override("font_size", 14 if compact else 15)
+	_attempts.visible = not compact
+	_exit.visible = not compact
 	_instruction.add_theme_font_size_override("font_size", 14 if compact else 15)
 	_prompt.add_theme_font_size_override("font_size", 15 if compact else 17)
 	_card.position = Vector2(16, 74 if compact else 82)

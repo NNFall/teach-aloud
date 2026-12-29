@@ -83,6 +83,9 @@ func _run() -> void:
 	_check(guide._card.size.y < 300.0, "guide background fits its content")
 	_check(guide._card.position.x == 16 and guide._card.position.y >= game.ui._student_panel.get_global_rect().end.y + 8 and guide._card.size.x <= 264.0, "guide uses a compact footprint below the pupil panel")
 	_check(game.session.history.is_empty() and not game.voice.connected, "test isolated from service and saved history")
+	_check("Enter" in guide._controls.text and "Пробел" not in guide._controls.text,
+		"first lesson advertises only the available test input")
+	await _check_talk_hints()
 	game.session.history.append({"role": "teacher", "actor": "leo", "mode": "independent", "text": "Good morning.", "input": "text"})
 	await _advance(2)
 	_check(guide._step == guide.Step.GREET, "old history cannot complete a greeting")
@@ -185,6 +188,37 @@ func _run() -> void:
 	quit(1 if failures else 0)
 
 
+func _check_talk_hints() -> void:
+	# Simulate HUD capabilities only. The session and voice service stay offline.
+	game.ui.set_options({"ai": true, "voice": false})
+	game.ui.set_status("leo", true, false, false, "", "disabled", false, false, "", false, true)
+	await _advance(3)
+	_check("Пробел" in guide._controls.text and "Enter" in guide._controls.text,
+		"muting pupil speech leaves teacher voice available on the current card")
+	guide.start_scene(5)
+	await _advance(3)
+	var practice: int = guide._practice_id
+	_check("Tab" in guide._controls.text and "Пробел" in guide._controls.text,
+		"handoff pairs the pupil selector with the available voice path")
+	game.ui.set_status("leo", true, false, false, "", "disabled", false, false, "", false, false)
+	await _advance(3)
+	_check("Пробел" not in guide._controls.text and "Tab" in guide._controls.text and "Enter" in guide._controls.text
+		and guide._practice_id == practice and guide._mini_turns == 0,
+		"recognition loss refreshes the handoff card without restarting it")
+	guide.start_course(0)
+	await _advance(3)
+	_check("Пробел" not in guide._controls.text and "Enter" in guide._controls.text,
+		"the course uses text while recognition is unavailable")
+	game.ui.set_status("leo", true, false, false, "", "disabled", false, false, "", false, true)
+	await _advance(3)
+	_check("Пробел" in guide._controls.text and guide.course.step == 0,
+		"recognition returning refreshes an open course without advancing it")
+	game.ui.set_options(game._options)
+	game.ui.set_status("leo", false, false, false, "", "disabled", false, false, "", false, false)
+	guide.start_scene(0)
+	await _advance(3)
+
+
 func _practice_scenes() -> void:
 	var original: Dictionary = guide.practice_context()
 	var saved_count: int = game.session.history.size()
@@ -261,6 +295,8 @@ func _practice_scenes() -> void:
 	_check(not guide.practice_context().completed and guide._mini_turns == 0, "previewing cube instructions cannot earn either step")
 	await _press(KEY_L)
 	_check(guide._heading.text == "Проветри класс", "L opens the window scene")
+	await _press(KEY_L)
+	_check(guide._heading.text == "Передай дальше" and guide.practice_context().words.is_empty(), "L opens the paired scene with no revealed words")
 	await _press(KEY_L)
 	_check(not guide.practice_context().mini and guide._step == guide.Step.GREET, "L returns to a fresh first lesson")
 

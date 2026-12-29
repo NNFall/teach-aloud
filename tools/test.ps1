@@ -18,7 +18,8 @@ if ($Suite.Count) {
 }
 if (-not $suites.Count) { throw 'No Godot tests found.' }
 $fixed = @('course_play','navigation','acting','gestures','lesson','gait','guide',
-    'highlight','teacher_hands','teacher_seat','pupil_jobs','robot_demo','presentation','mini_lesson','window_practice','quick_help')
+    'highlight','teacher_hands','teacher_seat','pupil_jobs','robot_demo','presentation','mini_lesson','window_practice','quick_help',
+    'relay_lesson','handoff','bench_parts','robot_assembly','pupil_acting','workstations','scene_picker','hud_clarity','line_card_bench')
 $run = Join-Path $repository ('build\checks\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6))
 New-Item -ItemType Directory -Path $run | Out-Null
 Write-Output "Logs: $run"
