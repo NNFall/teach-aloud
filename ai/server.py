@@ -19,7 +19,8 @@ from line_feedback import LineFeedbackInputError, line_feedback
 from dialogue import (ACTORS, QUESTION_INSTRUCTIONS, QUESTION_SCHEMA, SLIDE_INSTRUCTIONS,
                       REPLY_INSTRUCTIONS, REPLY_SCHEMA, SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA,
                       actor_for_context, allowed_actions, current_pending, dialogue_repair_reason,
-                      incomplete_utterance, model_context, one_phrase, safe_dialogue_fallback,
+                      incomplete_utterance, listener_context, delivery_status, model_context, one_phrase,
+                      safe_dialogue_fallback,
                       pupil_question, repeat_question, repeat_turn, turn_result, unrecognized_result)
 from openai_client import APIError, OpenAIClient
 
@@ -97,9 +98,20 @@ class Lesson:
         self.api = api
 
     def _check_turn(self, data, transcript, context, image, started):
+        context = listener_context(transcript, context)
         response = turn_result(data, transcript, context)
         if "repeat_previous" in response or incomplete_utterance(transcript):
             return response
+        if delivery_status(response, context) is False:
+            # Even a plausible "Okay" or a single take cannot count as a
+            # two-step delivery. Try once with the named pupil already selected.
+            fallback = {**response, "actions": [], "speech": "Could you say that again?"}
+            if time.monotonic() - started > 24:
+                return fallback
+            proposal = self._retry_plan(transcript, context, image)
+            if proposal is not None and delivery_status(proposal, context):
+                return proposal
+            return fallback
         reason = dialogue_repair_reason(data, response, context)
         if question := repeat_question(response, context, reason):
             return {**response, "speech": question, "actions": [], "repeat_previous": True}
@@ -111,9 +123,12 @@ class Lesson:
                 or not data.get("actions") or allowed_actions(data["actions"], context)
                 or time.monotonic() - started > 24):
             return response
-        LOG.info("stage=plan retry=1 reason=invalid_reference")
+        return self._retry_plan(transcript, context, image) or response
+
+    def _retry_plan(self, transcript, context, image):
+        LOG.info("stage=plan retry=1 reason=missing_or_invalid_plan")
         instructions = TURN_INSTRUCTIONS + """
-The previous plan used an invalid object or destination. Read only the teacher's
+The previous plan was missing or incomplete. Read only the teacher's
 request and the scene again. Return a complete new plan using exact IDs. Never
 put an object in the target field of take. A two-step order requires both steps.
 If you cannot identify a reference, ask a clarifying question with no actions.
@@ -124,7 +139,7 @@ If you cannot identify a reference, ask a clarifying question with no actions.
         except APIError as error:
             if error.blocked:
                 raise
-            return response
+            return None
         return turn_result(proposal, transcript, context)
 
     def _repair_reply(self, original, context, image, reason, started):
@@ -178,7 +193,8 @@ If you cannot identify a reference, ask a clarifying question with no actions.
         else:
             wav_bytes = read_audio(body["audio"])
             return self.voice_result(self.api.voice_turn(wav_bytes, context, image), context, image, started)
-        model_input = json.dumps({"teacher_text": transcript, "scene": model_context(context)}, ensure_ascii=False)
+        checked_context = listener_context(transcript, checked_context)
+        model_input = json.dumps({"teacher_text": transcript, "scene": model_context(checked_context)}, ensure_ascii=False)
         if context.get("request_kind") == "student_question":
             # Q is a UI operation, not a teacher sentence that can be answered "Okay".
             result = self.api.structured_response("student_question", QUESTION_INSTRUCTIONS,
