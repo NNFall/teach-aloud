@@ -173,10 +173,23 @@ def _uncertain(transcript, logprobs):
     return bool(scores and (min(scores) < -2.0 or sum(scores) / len(scores) < -0.8))
 
 
-def _reference_conflict(first, second):
+def _reference_conflict(first, second, *, assembly=False):
     first_words = re.findall(r"[^\W\d_]+", first.casefold().replace("grey", "gray"))
     second_words = re.findall(r"[^\W\d_]+", second.casefold().replace("grey", "gray"))
-    for references in (COLOR_WORDS, NAME_WORDS):
+    if first and second and (assembly or {"give", "pass", "hand"}.intersection(first_words + second_words)):
+        negative = r"\b(?:not|never|don['’]t)\b"
+        if bool(re.search(negative, first, re.I)) != bool(re.search(negative, second, re.I)):
+            return True
+    groups = [COLOR_WORDS, NAME_WORDS]
+    if assembly:
+        groups.extend(({"left", "right"}, {"wheel", "sensor", "battery"}))
+        # A retry can agree about a part while reversing the requested change.
+        install = {"attach", "install", "add", "fit", "insert", "mount", "connect", "put"}
+        remove = {"remove", "detach", "disconnect", "off"}
+        if ((install.intersection(first_words) and remove.intersection(second_words))
+                or (remove.intersection(first_words) and install.intersection(second_words))):
+            return True
+    for references in groups:
         earlier = tuple(dict.fromkeys(word for word in first_words if word in references))
         later = tuple(dict.fromkeys(word for word in second_words if word in references))
         if earlier and later and earlier != later:
@@ -452,7 +465,7 @@ def _attempt_turn(context, timeout, deadline, run_attempt):
             reason = "upstream_blocked" if error.blocked else "upstream_rejected"
             raise
         else:
-            if _reference_conflict(earlier, result[1]):
+            if _reference_conflict(earlier, result[1], assembly="robot_assembly" in context):
                 reason = "transcript_reference_conflict"
                 return _fallback(context), "", True
             reason = "ok"

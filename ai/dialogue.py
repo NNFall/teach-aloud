@@ -1,9 +1,11 @@
 import re
 
 from classroom_facts import air_facts, air_reply, placement_reply
+from pupil_handoff import PUPILS, confirmed_handoff, handoff_check, recipient_answer
+from robot_assembly import PARTS, VERBS as ASSEMBLY_VERBS, assembly_check, assembly_facts, assembly_question
 
 
-ACTORS = ("leo", "max")
+ACTORS = PUPILS
 PEOPLE = ("teacher", *ACTORS)
 
 # Each entry defines the required fields and describes the intent for the model.
@@ -11,6 +13,8 @@ ACTIONS = {
     "take": ("i", "", "pick up a movable item"),
     "place": ("i", "t", "place an item at a named surface or corner"),
     "give": ("i", "p", "hand an item to a person"),
+    "attach": ("r", "", "attach one missing part in robot_assembly"),
+    "remove": ("r", "", "remove one installed part in robot_assembly"),
     "move": ("", "t", "walk to a destination"),
     "look": ("o", "", "look at something"),
     "turn": ("o", "", "turn an object or turn toward a place"),
@@ -72,6 +76,7 @@ You are the selected pupil in a robotics class. Return ONE short, curious A2
 English question to your teacher, ending with a question mark (max 12 words).
 Use the latest lesson topic, the item being shown or a visible classroom detail.
 With robot_demo, pick a fresh topic: movement, light, wheels, battery or finish.
+With robot_assembly, ask about building the robot on the tablet or a part.
 Avoid recent questions from BOTH speakers, hints and requests to use controls.
 If there is no topic yet, ask what you are going to build. Vary the question
 from the last ones in history. Do not answer it, greet, acknowledge or mention
@@ -112,6 +117,8 @@ For physical classroom props only, use the addressed pupil's visible_items,
 even if empty. teacher_holding may be out of sight. Check door/window and box color.
 For robot_demo, motion is current, route is planned and turned records a past
 turn. Only the teacher uses the demo controls. Never operate them.
+In robot_assembly, the pupil uses a tablet remotely. No walking or physical
+props. Answer from installed and pointed on the tablet, not the test track.
 """.strip()
 
 TURN_INSTRUCTIONS = _PUPIL_STYLE + "\n\n" + """
@@ -133,13 +140,27 @@ close openable objects. A room_air reading is simulated Celsius. You can feel a
 draft by the window. Only change the window if asked, never just because the
 teacher says the classroom feels cold.
 
+Only with pupil_handoff=true can one pupil give an item to the other.
+"Leo, give the blue box to Max": actor leo, take blue_box then give blue_box
+to max. Omit take if Leo holds it. The recipient does not speak. A name after
+"Who should I give it to?" is the recipient. "Pass it back" needs evidence
+of a successful give and the recipient must still hold that item. Check
+both pupils' hands and busy state. Do not promise success in advance.
+
+Only in robot_assembly, propose ONE attach or remove, using the exact part
+ID left_wheel, right_wheel, sensor or battery. Never take a room item.
+Use robot_assembly.pointed for "this part". If the side is unclear, ask
+"Which wheel?" and wait. "The left one" then completes the same request.
+Do not change a busy build. No changes for questions or descriptions.
+
 A known item need not be visible to retrieve it. A reported
 squeak or stiff door does not tell you its cause. Report action success or
 failure only from a game event. Never replay a completed action. When proposing
 actions, say "Okay." Use empty strings for unused action fields. If you ask for
 clarification, return no actions.
 """.strip()
-_FIELDS = {"": '""', "i": "item ID", "t": "destination ID", "p": "person ID", "o": "item, destination or person ID"}
+_FIELDS = {"": '""', "i": "item ID", "t": "destination ID", "p": "person ID",
+           "r": "robot_assembly part ID", "o": "item, destination or person ID"}
 TURN_INSTRUCTIONS += "\n\nAllowed actions:\n" + "\n".join(
     f"{verb}: {label} (object={_FIELDS[obj]}, target={_FIELDS[target]})"
     for verb, (obj, target, label) in ACTIONS.items()
@@ -177,15 +198,20 @@ _PUPIL_PREFIX = re.compile(
 def addressed_pupil(text, context):
     """Keep the selected pupil unless there is a direct vocative."""
     selected = actor_for_context(context)
-    if not isinstance(text, str) or re.search(r"\b(?:leo\s*(?:,|and|&)\s*max|max\s*(?:,|and|&)\s*leo)\b", text, re.I):
+    if not isinstance(text, str):
         return selected
     phrase = text.strip().casefold()
+    if context.get("pupil_handoff") is True and recipient_answer(phrase, current_pending(context)):
+        return selected
     name = _PUPIL_PREFIX.match(phrase)
+    if name and re.match(r"\s*(?:,|and|&)\s*(?:leo|max)\b", phrase[name.end():]):
+        return selected
     if name and re.match(r"\s+(?:(?:can|will|did) you|is (?:the|this|that|it)\b.*\?)", phrase[name.end():]):
         return name[1]
     if name and not re.match(
             r"^\s+(?:is|has|had|was|wants|says|said|and|took|picked|opened|closed|holds|gave|"
-            r"likes|needs|can|will|did|does|went|brought|sees|told|asked|puts|gives|tells|looks|brings|takes)\b"
+            r"likes|needs|can|will|did|does|went|brought|sees|told|asked|puts|gives|tells|looks|brings|takes|"
+            r"passes|passed|hands|handed|received|got|attached|installed|removed|detached)\b"
             r"|^['’]s\b", phrase[name.end():]):
         return name[1]
     name = re.search(r",\s*(leo|max)[?!.]*$", phrase)
@@ -243,6 +269,11 @@ def delivery_status(result, context):
     if result.get("incomplete"):
         return None
     transcript = result["transcript"]
+    check = _exercise_check(transcript, context, result["actor"])
+    if check is not None:
+        return result["actions"] == check if isinstance(check, list) else None
+    if "robot_assembly" in context:
+        return None
     match = _DESK_ORDER.fullmatch(" ".join(_without_addressee(transcript).split()))
     if match and "teacher_desk" in context_ids(context.get("targets")):
         color, verb, target = match[1], "place", "teacher_desk"
@@ -318,6 +349,16 @@ def allowed_actions(actions, context):
     """Return no plan if any action is missing a required argument or uses an unknown ID."""
     if not isinstance(actions, list) or len(actions) > MAX_ACTIONS:
         return []
+    if "robot_assembly" in context:
+        facts = assembly_facts(context)
+        if not facts or facts["busy"] or len(actions) != 1 or not isinstance(actions[0], dict):
+            return []
+        step = actions[0]
+        verb, part = step.get("verb"), step.get("object")
+        if (verb not in ASSEMBLY_VERBS or part not in PARTS or step.get("target") != ""
+                or (verb == "attach") == (part in facts["installed"])):
+            return []
+        return [{"verb": verb, "object": part, "target": ""}]
     items = context_ids(context.get("items"))
     targets = context_ids(context.get("targets"))
     domains = {
@@ -342,18 +383,32 @@ def allowed_actions(actions, context):
         if not isinstance(action, dict):
             return []
         verb, obj, target = (action.get(field) for field in ("verb", "object", "target"))
-        if not all(isinstance(part, str) for part in (verb, obj, target)) or verb not in ACTIONS:
+        if (not all(isinstance(part, str) for part in (verb, obj, target))
+                or verb not in ACTIONS or verb in ASSEMBLY_VERBS):
             return []
         object_domain, target_domain, _ = ACTIONS[verb]
         obj = resolve(obj, object_domain)
         target = resolve(target, target_domain)
         if obj is None or target is None:
             return []
+        if verb == "give" and target in ACTORS and (
+                context.get("pupil_handoff") is not True or target == actor_for_context(context)):
+            return []
         if verb == "place":
             destination = records_by_id(context.get("targets")).get(target)
             if target in PEOPLE or isinstance(destination, dict) and destination.get("placeable") is False:
                 return []
         checked.append({"verb": verb, "object": obj, "target": target})
+    # A model sometimes repeats the pickup after the other pupil handed
+    # the box over. Remove only this redundant step, and only if both
+    # independent fields in the current snapshot attest to the same holder.
+    if (len(checked) == 2 and checked[0]["verb"] == "take" and checked[1]["verb"] in ("place", "give")
+            and checked[0]["object"] == checked[1]["object"]):
+        obj = checked[0]["object"]
+        actor = actor_for_context(context)
+        item = records_by_id(context.get("items")).get(obj)
+        if isinstance(item, dict) and item.get("holder") == actor and context.get("holding") == obj:
+            return checked[1:]
     return checked
 
 
@@ -419,6 +474,8 @@ def pupil_question(value, context):
         if row["text"].endswith("?") or re.match(r"^(?:what|which|where|why|how|when|who)\b", line):
             recent.append(line)
     recent = recent[-4:]
+    if assembly := assembly_facts(context):
+        return assembly_question(assembly, recent)
     valid = question.endswith("?") and len(question.split()) >= 2
     candidate = _spoken_name(_without_addressee(question)).rstrip("?!., ")
     demo = _robot_demo(context)
@@ -539,6 +596,17 @@ def model_context(context):
         compact["history"] = history
     if pending := current_pending(context):
         compact["pending"] = pending
+    for field in ("practice_goal", "request_kind"):
+        if value := _short_text(context.get(field)):
+            compact[field] = value
+    if assembly := assembly_facts(context):
+        compact["robot_assembly"] = assembly
+        # A nearby physical wheel or an old slide marker is not a tablet reference.
+        return compact
+    if context.get("pupil_handoff") is True:
+        compact["pupil_handoff"] = True
+        if exchange := confirmed_handoff(context, records_by_id(context.get("items"))):
+            compact["recent_event"] = exchange
     if demo := _robot_demo(context):
         compact["robot_demo"] = demo
     slide = context.get("slide")
@@ -556,9 +624,6 @@ def model_context(context):
                 active_slide["detail"] = label
         if active_slide:
             compact["slide"] = active_slide
-    for field in ("practice_goal", "request_kind"):
-        if value := _short_text(context.get(field)):
-            compact[field] = value
     for field in ("holding", "teacher_holding", "pointed", "selected"):
         if isinstance(identifier := reference_id(context.get(field)), str) and identifier:
             compact[field] = identifier
@@ -576,7 +641,7 @@ def model_context(context):
     for group, fields in (
         ("items", ("label", "name", "holder", "surface", "position")),
         ("targets", ("label", "name", "placeable", "kind", "openable", "open", "position")),
-        ("students", ("holding", "seated", "position")),
+        ("students", ("holding", "seated", "busy", "position")),
     ):
         if records := _model_records(context.get(group), fields):
             compact[group] = records
@@ -738,7 +803,8 @@ def _narrating_own_action(transcript):
     phrase = " ".join(re.findall(r"[a-z']+", transcript.casefold().replace("’", "'")))
     if re.search(r"\b(?:can you|will you|could you|would you|please|your turn|now you)\b", phrase):
         return False
-    if re.search(r"[.!?;,]\s*(?:(?:leo|max|then|now)[, ]+)?(?:put|bring|take|pick|give|move|turn|open|close)\b", transcript, re.I):
+    if re.search(r"[.!?;,]\s*(?:(?:leo|max|then|now)[, ]+)?"
+                 r"(?:put|bring|take|pick|give|pass|hand|move|turn|open|close|attach|remove)\b", transcript, re.I):
         return False
     return bool(re.match(
         r"^(?:(?:um+|uh+|erm+|okay|ok|leo|max|look|now|first|then) )*"
@@ -746,6 +812,8 @@ def _narrating_own_action(transcript):
         r"(?:(?:am|are|just|already|will|can|have|going to|plan to|intend to|"
         r"want to|about to|usually|always) )*"
         r"(?:put|putting|took|take|taking|pick|picked|picking|move|moved|moving|"
+        r"gave|give|giving|pass|passed|passing|hand|handed|handing|"
+        r"attach|attached|attaching|remove|removed|removing|install|installed|installing|"
         r"open|opened|opening|close|closed|closing|turn|turned|turning|hold|holding|"
         r"show|showing|start|starting|share|sharing|change|changing)\b",
         phrase))
@@ -757,6 +825,40 @@ def _without_addressee(text):
         if phrase[name.end():].startswith((" ", ",", ":")):
             phrase = phrase[name.end():].lstrip(" ,:")
     return re.sub(r",\s*(?:leo|max)[.?!]*$", "", phrase).strip()
+
+
+def _exercise_check(transcript, context, actor):
+    """Keep local scene answers separate from the proposed action plan.
+
+    An expected plan is a constraint on the model, never a source of actions.
+    """
+    def words(text):
+        return " ".join(_without_addressee(text).split()).rstrip(".?! ")
+
+    phrase = words(transcript)
+    pending = current_pending(context) if actor == actor_for_context(context) else {}
+    if pending:
+        if addressed_pupil(pending["request"], {"active_student": actor}) != actor:
+            pending = {}
+        else:
+            pending = {**pending, "request": words(pending["request"])}
+    if "robot_assembly" in context or re.search(r"\b(?:wheel|sensor|battery)\b", phrase):
+        check = assembly_check(phrase, context, pending)
+        if check is not None or "robot_assembly" in context:
+            return check
+    if context.get("pupil_handoff") is True and re.fullmatch(
+            r"(?:(?:can|could|will|would) you )?(?:please )?(?:put|place|set|leave) it (?:on|onto) my (?:desk|table)(?:,? please)?", phrase):
+        held = context.get("holding")
+        item = records_by_id(context.get("items")).get(held) if isinstance(held, str) else None
+        if isinstance(item, dict) and item.get("holder") == actor and "teacher_desk" in context_ids(context.get("targets")):
+            return [{"verb": "place", "object": held, "target": "teacher_desk"}]
+    if not re.search(r"\b(?:give|gave|hand|handed|pass|passed|bring|take|carry|deliver|has|holds|holding|have|got)\b", phrase) and not pending:
+        return None
+    answer = recipient_answer(transcript.strip().casefold(), pending)
+    point = reference_id(context.get("pointed"))
+    return handoff_check(answer or phrase, context, actor, pending, records_by_id(context.get("items")),
+                         records_by_id(context.get("students")), _scene_names(context),
+                         point if isinstance(point, str) else "")
 
 
 def _demo_reply(phrase, demo):
@@ -827,6 +929,8 @@ def _marked_detail(slide):
 
 def _classroom_reply(transcript, context, actor):
     """Resolve narrow scene questions. Leave open-ended conversation to the pupil."""
+    if "robot_assembly" in context:
+        return ""
     phrase = _without_addressee(transcript).rstrip(".?! ")
     if label := _marked_detail(context.get("slide")):
         if re.fullmatch(r"what (?:am )?i pointing (?:at|to)(?: (?:now|here|on the slide))?", phrase):
@@ -926,7 +1030,8 @@ _GREETING = re.compile(r"(?:hi|hello|hey|good (?:morning|afternoon|evening))"
 _NEGATED_REQUEST = re.compile(
     r"^(?:(?:please|now|no|can you|could you|would you)[,\s]+)*"
     r"(?:don't|do not|never|not)\s+(?:please\s+)?"
-    r"(?:open|close|shut|take|pick|put|move|carry|give|bring|drop|turn|touch|grab|go|walk|sit|stand)\b"
+    r"(?:open|close|shut|take|pick|put|move|carry|give|bring|pass|hand|attach|remove|install|detach|"
+    r"drop|turn|touch|grab|go|walk|sit|stand)\b"
 )
 
 
@@ -939,7 +1044,8 @@ def _descriptive_turn(transcript):
                 r"(?:is|are|was|were|has|have|did|does) (?:it|this|that|there|the|you|i|we|leo|max)\b)", phrase):
         return True
     if re.match(r"^(?:(?:the|this|that) (?:blue |red )?(?:box|window|door|robot)|leo|max|it) "
-                r"(?:is|was|has|took|opened|closed|holds|moved|turned)\b", transcript.strip(), re.I):
+                r"(?:is|was|has|took|opened|closed|holds|moved|turned|gave|gives|passed|passes|handed|hands|"
+                r"attached|removed|installed|detached)\b", transcript.strip(), re.I):
         return True
     # Keep indirect suggestions such as "Why don't you open it?"
     return bool(re.match(r"^(?:what|which|who|where|when|why|how)\b", phrase)
@@ -1035,7 +1141,8 @@ def _topic_words(text):
 def dialogue_repair_reason(data, result, context):
     """Conservative signals that the audio reply and the reliable words disagree."""
     transcript, speech = result["transcript"], result["speech"]
-    if result["actions"] or not transcript or _classroom_reply(transcript, context, result["actor"]):
+    if (result["actions"] or not transcript or _classroom_reply(transcript, context, result["actor"])
+            or _exercise_check(transcript, context, result["actor"]) is not None):
         return ""
     phrase = _without_addressee(transcript)
     reply = re.sub(r", teacher(?=[.?!]*$)", "", speech.casefold())
@@ -1154,7 +1261,9 @@ def _naming_reply(transcript, speech, context):
 def turn_result(data, transcript, context):
     if replay := repeat_turn(transcript, context):
         return replay
-    actor = addressed_pupil(transcript, context)
+    context = listener_context(transcript, context)
+    actor = actor_for_context(context)
+    check = _exercise_check(transcript, context, actor)
     proposal = data.get("actions")
     if isinstance(proposal, list) and _hand_request(transcript, context) is not None:
         # Some responses represent handing an item over as placing it on
@@ -1165,9 +1274,21 @@ def turn_result(data, transcript, context):
     if incomplete_utterance(transcript):
         actions = []
         speech = "Could you finish that?"
+    elif isinstance(check, str):
+        actions = []
+        speech = check
+    elif isinstance(check, list):
+        # A partial plan, a different recipient or the other wheel cannot run.
+        if actions != check:
+            actions = []
+        speech = "Okay." if actions else "Could you say that again?"
     elif answer := _classroom_reply(transcript, context, actor):
         actions = []
         speech = answer
+    elif any(step["verb"] in ASSEMBLY_VERBS or step["verb"] == "give" and step["target"] in ACTORS
+             for step in actions):
+        actions = []
+        speech = "Could you say that again?"
     elif data.get("actions") and _actionless_utterance(transcript, context):
         actions = []
         speech = "I see."
