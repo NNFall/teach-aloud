@@ -21,6 +21,7 @@ const PUPIL_ACTIONS := ["take", "place", "give", "move", "look", "point", "turn"
 
 var active_student := "leo"
 var history: Array = []
+var _history_writer := preload("res://scripts/history_writer.gd").new(HISTORY_FILE)
 var options: Dictionary = {}
 var world
 var player
@@ -156,6 +157,7 @@ func cancel_service_requests() -> void:
 
 
 func tick() -> void:
+	_history_writer.tick(history)
 	for actor: String in _plans.keys():
 		var plan: Dictionary = _plans.get(actor, {})
 		if plan.has("waiting_for") and not world.opening_in_motion(plan.waiting_for):
@@ -839,9 +841,12 @@ func _remember(role: String, text: String, actor: String, mode: String, input: S
 			_current_lesson.pop_front()
 	turn_recorded.emit(row.duplicate(true))
 	if not _test_mode:
-		var file := FileAccess.open(HISTORY_FILE, FileAccess.WRITE)
-		if file != null:
-			file.store_string(JSON.stringify(history))
+		_history_writer.changed()
+
+
+func _exit_tree() -> void:
+	if not _history_writer.close(history):
+		push_warning("Lesson history could not be saved on exit.")
 
 
 func _load_history() -> void:

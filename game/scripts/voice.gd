@@ -85,6 +85,9 @@ var _last_spoken_actor: String = ""
 var _last_spoken_audio: AudioStreamWAV
 var _last_spoken_text: String = ""
 var _last_spoken_speed: float = 1.0
+# At most one completed cloud confirmation per pupil for this classroom.
+# No user speech, slide contents or generated dialogue enter this bank.
+var _confirmations: Dictionary = {}
 var _discard_speech: bool = false
 var _pending_turn: Dictionary = {}
 var _slide_index: int = 0
@@ -933,10 +936,17 @@ func speak(actor: String, text: String, speed: float = 1.0) -> void:
 	if busy:
 		failed.emit("speak", "Озвучивание пока занято предыдущим запросом.")
 		return
+	var rate := clampf(speed, 0.25, 1.5)
+	if text == "Okay." and can_speak and _confirmations.has(actor):
+		var clip: Dictionary = _confirmations[actor]
+		if clip.speed == rate:
+			_voice_speech_transport = "memory"
+			if _play_stream(clip.audio, actor, false, text, rate):
+				return
 	_speech_actor = actor
 	_discard_speech = false
 	_speech_uses_stream = _speech_stream_available
-	_speech_payload = {"actor": actor, "text": text, "speed": clampf(speed, 0.25, 1.5)}
+	_speech_payload = {"actor": actor, "text": text, "speed": rate}
 	if _speech_uses_stream:
 		_speech_payload["stream"] = true
 	_start_speech_request()
@@ -1058,9 +1068,11 @@ func _cache_spoken_line(audio: AudioStreamWAV, actor: String, text: String, spee
 	_last_spoken_actor = actor
 	_last_spoken_text = text
 	_last_spoken_speed = speed
+	if audio != null and actor in ["leo", "max"] and text == "Okay." and audio.get_length() <= 3.0:
+		_confirmations[actor] = {"audio": audio, "speed": speed}
 
 
-# Keep only the most recent complete line from each of the two conversations
+# Keep the most recent complete line from each of the two conversations
 # in memory. An interrupted or still streaming reply is never a replay.
 func take_replay() -> Dictionary:
 	var clip := {"audio": _last_spoken_audio, "actor": _last_spoken_actor, "text": _last_spoken_text, "speed": _last_spoken_speed}
@@ -1554,6 +1566,7 @@ func shutdown() -> void:
 		return
 	_closing = true
 	cancel_service_requests()
+	_confirmations.clear()
 	_last_spoken_actor = ""
 	_last_spoken_audio = null
 	_last_spoken_text = ""

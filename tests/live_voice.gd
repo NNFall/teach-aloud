@@ -312,6 +312,21 @@ func _run() -> void:
 	voice.end_recording({}, "slide-fixture")
 	_check(await _until(func() -> bool: return turns.size() == 4) and server.http_turns.back().slide_image == "slide-fixture" and server.commits.size() == 3, "a slide image uses the existing HTTP turn and never commits live audio")
 
+	var before_speech: int = server.spoken.size()
+	var previous: Dictionary = voice.take_replay()
+	voice.speak("leo", "Okay.", 0.8)
+	_check(voice.playing_speech() and not voice.is_replay() and voice._speech_player.stream == previous.audio,
+		"a new command reuses its pupil's completed confirmation even when the last line was cleared")
+	_check(await _until(func() -> bool: return not voice.playing_speech()) and server.spoken.size() == before_speech,
+		"same confirmation needs no extra cloud speech and remains replayable")
+	for pair in [["leo", 0.95], ["max", 0.95]]:
+		voice.speak(pair[0], "Okay.", pair[1])
+		_check(await _until(func() -> bool: return voice.playing_speech()) and server.spoken.size() == before_speech + 1,
+			"a different pupil or speed requests fresh audio")
+		server.send({"type": "done"})
+		_check(await _until(func() -> bool: return not voice.playing_speech()), "new confirmation completed")
+		before_speech = server.spoken.size()
+	_check(voice._confirmations.size() == 2, "one short confirmation per speaker")
 	server.commit_mode = "blocked"
 	voice.begin_recording()
 	voice.feed_recording_pcm16(pcm)
@@ -319,6 +334,7 @@ func _run() -> void:
 	_check(await _until(func() -> bool: return voice._blocked), "explicit service denial disables the client")
 	_check(server.http_turns.size() == 4 and turns.size() == 4 and not voice.busy, "denied request never falls back to HTTP")
 	voice.shutdown()
+	_check(voice._confirmations.is_empty(), "session close clears both confirmations")
 
 	server.commit_mode = "answer"
 	var boundary_client: Node = load("res://scripts/voice.gd").new()

@@ -98,6 +98,8 @@ Deploy the Teach Aloud backend on your VPS and give the Windows client its HTTPS
 
 When live voice is available, the game keeps an authenticated WebSocket to the classroom server while active. It sends microphone audio only during push-to-talk, in 80 ms chunks. Release commits the turn, so pauses do not trigger a response. Each turn allows 30 seconds of audio. The last five seconds show a countdown. If you keep speaking beyond the limit, the game cancels the recording to avoid posting an incomplete command. Older servers can still accept the completed recording over HTTPS.
 
+The client can reuse a completed cloud recording of “Okay.” for the same pupil and voice speed. This short clip stays in memory for the current classroom. Every new command still goes to the server for interpretation. Lesson history is saved in the background.
+
 The backend uses official OpenAI Realtime for spoken turns and synthesized replies, with audio streaming enabled, and the OpenAI Responses API for typed turns, private coaching and slide analysis. When you send a turn, the game can include recent dialogue and the relevant classroom state. In enlarged view (**X**), a visible ring attaches a copy of the slide to your spoken or typed turn. Clear the ring or exit this view before discussing something else. A slide can also be sent when you use **Q** or type an explicit reference to the slide. Keep the OpenAI API key on the server. Keep server addresses, session tokens and private lesson material out of public commits.
 
 ## Prototype scope
