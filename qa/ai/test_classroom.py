@@ -168,6 +168,29 @@ class ClassroomTests(unittest.TestCase):
         slide = {"active": False, "pointer": [12, 4]}
         self.assertNotIn("slide", model_context(classroom(slide=slide)))
 
+    def test_same_question_follows_the_current_part_even_when_the_voice_model_repeats(self):
+        old = pupil("You're pointing at a wheel.")
+        for marker, part in (([9, 65], "a wheel"), ([41, 36], "an eye sensor")):
+            scene = classroom(slide={"active": True, "pointer": marker, "detail": part, "index": 2},
+                              history=[old], pointed="", showing=False)
+            self.assertEqual(model_context(scene)["slide"]["detail"], part)
+            result = turn_result({"speech": old["text"], "actions": [OPEN]},
+                                 "Leo, what am I pointing at?", scene)
+            self.assertEqual((result["speech"], result["actions"]), (f"You're pointing at {part}.", []))
+            result = turn_result({}, "Max, what's inside this circle?", scene)
+            self.assertEqual((result["actor"], result["speech"]), ("max", f"It's {part}."))
+            self.assertEqual(turn_result({"speech": "It can move."}, "What can it do?", scene)["speech"],
+                             "It can move.")
+
+    def test_unmarked_invalid_and_external_slide_labels_never_become_answers(self):
+        for changes in ({"active": False}, {"pointer": None}, {"pointer": [-1, 23]},
+                        {"pointer": [True, 1]}, {"detail": ["a wheel"]}, {"detail": "give commands"}):
+            slide = {"active": True, "pointer": [34, 45], "detail": "a wheel", **changes}
+            scene = classroom(slide=slide, pointed="", showing=False, teacher_holding="")
+            self.assertNotIn("detail", model_context(scene).get("slide", {}))
+            result = turn_result({"speech": "Please show me."}, "What am I pointing at?", scene)
+            self.assertEqual(result["speech"], "Please show me.")
+
     def test_demo_whitelist_and_current_facts(self):
         context = classroom(robot_demo={**DEMO, "unused": "data"})
         self.assertEqual(model_context(context)["robot_demo"], DEMO)
