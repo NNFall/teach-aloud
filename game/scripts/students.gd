@@ -11,6 +11,9 @@ const DYNAMIC_PADDING: float = 0.018
 const PASSING_LOOKAHEAD: float = 0.96
 const HAND_REACH: float = 0.93
 const GIVE_REACH: float = 0.96
+const HANDOFF_HEIGHT: float = 0.95
+const HANDLE_RADIUS: float = 0.105
+const REACH_ATTEMPTS: int = 3
 const QUEUE_LIMIT: int = 8
 const PLACE_SECONDS: float = 0.41
 const PICKUP_SECONDS: float = 0.23
@@ -23,6 +26,8 @@ var _player: Node3D
 var _grid := AStarGrid2D.new()
 var _obstacles: Array[Dictionary] = []
 var _blocked: Array[Rect2] = []
+var _door_index := -1
+var _door_cells: Array[Vector2i] = []
 var _chairs: Dictionary = {}
 var _chair_exits: Dictionary = {}
 var _floor: float = 0.0
@@ -33,8 +38,7 @@ var _attention: Dictionary = {}
 var _prop_turn: Dictionary = {}
 var _placements: Dictionary = {}
 var _worktops: Dictionary = {}
-var _pickup_worktops: Dictionary = {}
-var _drop_worktops: Dictionary = {}
+var _deliveries: Dictionary = {}
 var _payload_blends: Dictionary = {}
 
 
@@ -66,6 +70,9 @@ func execute(actor: String, actions: Array) -> void:
 		if not entry is Dictionary:
 			finished.emit(actor, false, "What should I do?")
 			return
+	# A direct instruction takes priority over giving way in the window aisle.
+	if actors[actor].is_walking():
+		actors[actor].stop_walking()
 	_serial += 1
 	_queues[actor] = _serial
 	_run(actor, actions.duplicate(true), _serial)
@@ -159,8 +166,12 @@ func _perform(actor: String, action: Dictionary, token: int) -> String:
 		"give":
 			return await _give(actor, id if not id.is_empty() else _held_item(actor), target, token)
 		"move":
-			if not await _approach(actor, target if not target.is_empty() else id, "", "move", token):
+			var destination := target if not target.is_empty() else id
+			if destination in ["approach_door", "approach_window"]:
+				return await _prepare_handle(actor, destination, token)
+			if not await _approach(actor, destination, "", "move", token):
 				return "I can't get there."
+			pupil.face_point(_position(destination))
 		"look", "point":
 			var focus := _position(id if not id.is_empty() else target)
 			if not focus.is_finite():
@@ -200,32 +211,33 @@ func _take(actor: String, id: String, token: int) -> String:
 	var failure := _cannot_take(actor, id)
 	if not failure.is_empty():
 		return failure
-	if not await _approach(actor, id, "", "take", token):
-		failure = _cannot_take(actor, id)
-		return failure if not failure.is_empty() else "I can't reach it."
 	var pupil = actors[actor]
-	var point := _position(id)
 	var item: Dictionary = _world.items[id]
 	var size: Vector3 = item["size"]
 	var mesh: Node3D = item["node"]
-	await _reach(actor, point, token, size, mesh.global_basis)
-	if not _current(actor, token):
-		return ""
-	failure = _cannot_take(actor, id)
-	if not failure.is_empty():
-		return failure
-	point = _position(id)
-	if not _in_reach(pupil.global_position, point, "take"):
-		return "I can't reach it."
-	if not _world.claim(id, actor):
+	for attempt in REACH_ATTEMPTS:
+		if not await _approach(actor, id, "", "take", token):
+			failure = _cannot_take(actor, id)
+			return failure if not failure.is_empty() else "I can't reach it."
+		var point := _position(id)
+		await _reach(actor, point, token, size, mesh.global_basis)
+		if not _current(actor, token):
+			return ""
+		pupil.set_reaching(false)
 		failure = _cannot_take(actor, id)
-		return failure if not failure.is_empty() else "I can't take it."
-	pupil.has_payload = true
-	_pickup_worktops[actor] = _pickup_worktop(mesh.global_transform, size)
-	_prop_turn.erase(id)
-	pupil.set_reaching(false)
-	await _pause(actor, token, 0.26)
-	return ""
+		if not failure.is_empty():
+			return failure
+		var latest := _position(id)
+		if latest.distance_to(point) > 0.045 or not _in_reach(pupil.global_position, latest, "take"):
+			continue
+		if not _world.claim(id, actor):
+			failure = _cannot_take(actor, id)
+			return failure if not failure.is_empty() else "I can't take it."
+		pupil.has_payload = true
+		_prop_turn.erase(id)
+		await _pause(actor, token, 0.26)
+		return ""
+	return "I can't reach it."
 
 
 func _place(actor: String, id: String, target: String, token: int) -> String:
@@ -233,38 +245,55 @@ func _place(actor: String, id: String, target: String, token: int) -> String:
 		return "I don't have it."
 	if not _world.has_target(target):
 		return "Where should I put it?"
-	_drop_worktops[actor] = _worktops.get(target, {})
-	if not await _approach(actor, target, id, "place", token):
-		return "I can't put it there."
+	# Don't send two pupils into the same one-person aisle for the same spot.
+	# The second pupil chooses a free place after the first has put theirs down.
+	while _current(actor, token) and _delivering_to(target):
+		await get_tree().physics_frame
+	if not _current(actor, token):
+		return ""
+	if _holder(id) != actor:
+		return "I don't have it."
+	_deliveries[actor] = {"target": target, "point": Vector3.INF}
 	var pupil = actors[actor]
-	var point := _action_position(target, id, "place")
 	var size: Vector3 = _world.items[id]["size"]
-	await _reach(actor, point, token, size, Basis.IDENTITY, true)
-	if not _current(actor, token):
+	var model: Node3D = _world.items[id]["node"]
+	for attempt in REACH_ATTEMPTS:
+		if not await _approach(actor, target, id, "place", token):
+			return "I can't put it there."
+		var point := _action_position(target, id, "place")
+		await _reach(actor, point, token, size, Basis.IDENTITY, true)
+		if not _current(actor, token):
+			return ""
+		if _holder(id) != actor:
+			return "I don't have it."
+		var latest := _action_position(target, id, "place")
+		if not _in_reach(pupil.global_position, latest, "place") or latest.distance_to(point) > 0.045:
+			pupil.set_reaching(false)
+			continue
+		_placements[actor] = {"target": target, "from": model.global_transform, "to": latest, "elapsed": 0.0}
+		await _pause(actor, token, PLACE_SECONDS + 0.050)
+		if not _current(actor, token):
+			return ""
+		_placements.erase(actor)
+		pupil.set_reaching(false)
+		if _holder(id) != actor:
+			return "I don't have it."
+		var destination := _action_position(target, id, "place")
+		if not _in_reach(pupil.global_position, destination, "place") or destination.distance_to(latest) > 0.045:
+			continue
+		_deliveries.erase(actor)
+		_world.release_item(id, destination)
+		pupil.has_payload = false
+		await _pause(actor, token, 0.17)
 		return ""
-	point = _action_position(target, id, "place")
-	if _holder(id) != actor:
-		return "I don't have it."
-	if not _in_reach(pupil.global_position, point, "place"):
-		return "I can't put it there."
-	var item: Dictionary = _world.items[id]
-	var model: Node3D = item["node"]
-	_placements[actor] = {"from": model.global_transform, "to": point, "elapsed": 0.0}
-	await _pause(actor, token, PLACE_SECONDS + 0.050)
-	if not _current(actor, token):
-		return ""
-	var latest := _action_position(target, id, "place")
-	if _holder(id) != actor:
-		return "I don't have it."
-	if not _in_reach(pupil.global_position, latest, "place") or latest.distance_to(point) > 0.045:
-		return "There's no room now."
-	_placements.erase(actor)
-	_drop_worktops.erase(actor)
-	_world.release_item(id, latest)
-	pupil.has_payload = false
-	pupil.set_reaching(false)
-	await _pause(actor, token, 0.17)
-	return ""
+	return "There's no room now."
+
+
+func _delivering_to(target: String) -> bool:
+	for delivery: Dictionary in _deliveries.values():
+		if delivery["target"] == target:
+			return true
+	return false
 
 
 func _give(actor: String, id: String, target: String, token: int) -> String:
@@ -274,23 +303,57 @@ func _give(actor: String, id: String, target: String, token: int) -> String:
 		return "Who should I give it to?"
 	if not _held_item(target).is_empty():
 		return "Your hands are full." if target == "teacher" else "Their hands are full."
-	if not await _approach(actor, target, "", "give", token):
-		return "I can't get close enough."
 	var pupil = actors[actor]
-	var point := _position(target)
-	await _reach(actor, point + Vector3.UP * 0.95, token)
-	if not _current(actor, token):
+	for attempt in REACH_ATTEMPTS:
+		var approached := await _approach(actor, target, id, "give", token)
+		if not _current(actor, token):
+			return ""
+		if approached:
+			await _reach(actor, _position(target) + Vector3.UP * HANDOFF_HEIGHT, token)
+			if not _current(actor, token):
+				return ""
+			pupil.set_reaching(false)
+		if id.is_empty() or _holder(id) != actor:
+			return "I don't have it."
+		if not _held_item(target).is_empty():
+			return "Your hands are full." if target == "teacher" else "Their hands are full."
+		if not approached:
+			break
+		var point := _position(target)
+		# The teacher may have taken another step during the handover.
+		if not _in_reach(pupil.global_position, point, "give") or not pupil.is_facing(point):
+			continue
+		if not _world.transfer_item(id, actor, target):
+			return "I couldn't give it to you."
+		pupil.has_payload = false
+		if actors.has(target) and actors[target].is_seated():
+			await _clear_handoff(actor, target, token)
 		return ""
-	point = _position(target)
-	if not _in_reach(pupil.global_position, point, "give"):
-		return "I can't get close enough."
-	if not _held_item(target).is_empty():
-		return "Your hands are full." if target == "teacher" else "Their hands are full."
-	if not _world.transfer_item(id, actor, target):
-		return "I couldn't give it to you."
-	pupil.has_payload = false
-	pupil.set_reaching(false)
-	return ""
+	return "I can't get close enough."
+
+
+func _clear_handoff(actor: String, target: String, token: int) -> void:
+	# The short aisle between desks is just wide enough for one person.
+	# Leave both the chair and its exit to the pupil who received the item.
+	var recipient = actors[target]
+	var pupil = actors[actor]
+	var landing: Vector3 = recipient.global_position
+	var side := signf(landing.x - recipient.occupancy_position().x)
+	var clear := landing + Vector3(side * 0.86, 0.0, -0.40)
+	var route := _plan(actor, _flat(pupil.global_position), clear, "step")
+	if route.is_empty():
+		clear.z = landing.z + 0.40
+		route = _plan(actor, _flat(pupil.global_position), clear, "step")
+	if route.is_empty():
+		return
+	pupil.set_route(route)
+	var elapsed := 0.0
+	while _current(actor, token) and pupil.is_walking() and elapsed < 2.0:
+		await get_tree().physics_frame
+		elapsed += get_physics_process_delta_time()
+	if _current(actor, token):
+		pupil.stop_walking()
+		pupil.face_point(recipient.occupancy_position())
 
 
 func _sit(actor: String, token: int) -> String:
@@ -299,7 +362,15 @@ func _sit(actor: String, token: int) -> String:
 		return ""
 	if not _held_item(actor).is_empty():
 		return "I need to put this down."
+	var other := _window_blocker(actor)
+	if not other.is_empty():
+		await _give_way_at_window(actor, other, token)
+		if not _current(actor, token):
+			return ""
 	if not _chair_exits.has(actor) or not await _approach(actor, actor, "", "seat", token):
+		other = _window_blocker(actor)
+		if not other.is_empty():
+			return "%s is in the way." % actors[other].display_name
 		return "I can't reach my chair."
 	if not _current(actor, token):
 		return ""
@@ -308,13 +379,63 @@ func _sit(actor: String, token: int) -> String:
 	pupil.face_point(forward)
 	pupil.look_at_point(seat + Vector3.FORWARD * 2.0 + Vector3.UP)
 	await _pause(actor, token, 0.50)
+	await _wait_facing(actor, forward, token)
+	await _pause(actor, token, 0.10)
 	if not _current(actor, token):
 		return ""
+	if not _held_item(actor).is_empty():
+		return "I need to put this down."
 	var shift: Vector3 = seat - pupil.global_position
 	shift.y = 0.0
 	pupil.set_seated(true, shift)
-	await _pause(actor, token, 0.63)
+	await _pause(actor, token, 1.0 / PUPIL.CHAIR_SPEED + 0.025)
 	return ""
+
+
+func _window_blocker(actor: String) -> String:
+	var here := _flat(actors[actor].occupancy_position())
+	if not _worktops.has("desk_3") or here.distance_to(_flat(_position("window"))) > 0.95:
+		return ""
+	var desk: Rect2 = _worktops["desk_3"]["rect"]
+	for other: String in actors:
+		if other == actor:
+			continue
+		var at := _flat(actors[other].occupancy_position())
+		if at.x < desk.position.x - CLEARANCE and at.y > here.y and at.y < desk.end.y + 0.50:
+			return other
+	return ""
+
+
+func _give_way_at_window(actor: String, other: String, token: int) -> void:
+	var peer = actors[other]
+	while _current(actor, token) and _world.opening_in_motion("window"):
+		await get_tree().physics_frame
+	if not _current(actor, token):
+		return
+	if is_busy(other) or peer.is_walking() or not peer.is_standing() or not _held_item(other).is_empty():
+		return
+	# The first gap beside the desk is just wide enough to let someone pass.
+	# Use a single clear grid cell and refuse detours out of the window aisle.
+	var desk: Rect2 = _worktops["desk_3"]["rect"]
+	var corner := Vector2(desk.position.x, desk.end.y + CLEARANCE + CELL * 0.5)
+	var side := _grid.get_point_position(_cell(corner))
+	var from := _flat(peer.global_position)
+	var route := _plan(other, from, Vector3(side.x, _floor, side.y), "aside")
+	var length := 0.0
+	for point in route:
+		length += from.distance_to(point)
+		from = point
+	if route.is_empty() or length > 1.8:
+		return
+	peer.set_route(route)
+	var elapsed := 0.0
+	while _current(actor, token) and not is_busy(other) and peer.is_walking() and elapsed < 3.0:
+		if not _held_item(other).is_empty():
+			break
+		await get_tree().physics_frame
+		elapsed += get_physics_process_delta_time()
+	if not is_busy(other):
+		peer.stop_walking()
 
 
 func _get_up(actor: String, token: int) -> bool:
@@ -326,6 +447,8 @@ func _get_up(actor: String, token: int) -> bool:
 				return false
 			await get_tree().physics_frame
 			elapsed += get_physics_process_delta_time()
+		if not _current(actor, token):
+			return false
 		pupil.set_seated(false)
 	while _current(actor, token) and not pupil.is_standing():
 		await get_tree().physics_frame
@@ -343,6 +466,31 @@ func _chair_exit_occupied(actor: String) -> bool:
 	return false
 
 
+func _prepare_handle(actor: String, approach: String, token: int) -> String:
+	var id := approach.trim_prefix("approach_")
+	if not _held_item(actor).is_empty():
+		return "My hands are full."
+	if not await _approach(actor, approach, "", "handle", token):
+		return "I can't reach it."
+	# The session operates the hinge after this move. Turn to the actual panel,
+	# not to the safe floor marker beside it, and reach towards its near edge.
+	var pupil = actors[actor]
+	var panel: AABB = _world.box_for(id)
+	var contact := Vector3(pupil.global_position.x, 0.94, pupil.global_position.z).clamp(panel.position, panel.end)
+	if id == "window":
+		contact = Vector3(panel.get_center().x, 1.32, pupil.global_position.z)
+	else:
+		contact = contact.lerp(panel.get_center(), 0.26)
+	await _reach(actor, contact, token)
+	await _pause(actor, token, 0.10)
+	if not _current(actor, token):
+		return ""
+	if not _held_item(actor).is_empty():
+		return "My hands are full."
+	_attention[actor] = Time.get_ticks_msec() + 850
+	return ""
+
+
 func _reach(
 	actor: String, point: Vector3, token: int,
 	size: Vector3 = Vector3.ONE * 0.10, object_basis: Basis = Basis.IDENTITY, placing: bool = false
@@ -355,6 +503,11 @@ func _reach(
 	pupil.set_reach_contact(point + Vector3.UP * size.y * 0.53, size, object_basis, placing)
 	pupil.set_reaching(true, point.y)
 	await _pause(actor, token, 0.38)
+	await _wait_facing(actor, point, token)
+
+
+func _wait_facing(actor: String, point: Vector3, token: int) -> void:
+	var pupil = actors[actor]
 	var elapsed: float = 0.0
 	while _current(actor, token) and not pupil.is_facing(point) and elapsed < 0.35:
 		await get_tree().physics_frame
@@ -369,14 +522,15 @@ func _pause(actor: String, token: int, duration: float) -> void:
 
 
 func _stop(actor: String) -> void:
-	_finish(actor, true, "I stopped.")
 	actors[actor].lower_hand()
+	actors[actor].point_for(0.0)
+	_finish(actor, true, "I stopped.")
 
 
 func _finish(actor: String, success: bool, message: String) -> void:
 	_queues.erase(actor)
 	_placements.erase(actor)
-	_drop_worktops.erase(actor)
+	_deliveries.erase(actor)
 	var pupil = actors[actor]
 	pupil.stop_walking()
 	pupil.set_reaching(false)
@@ -423,16 +577,27 @@ func _position(id: String) -> Vector3:
 
 func _action_position(target: String, id: String, mode: String) -> Vector3:
 	if mode == "place":
-		return _world.place_position(target, id)
+		var delivery: Dictionary = _deliveries.get(_holder(id), {})
+		delivery["point"] = _world.place_near(target, id, delivery.get("point", Vector3.INF))
+		return delivery["point"]
 	if mode == "seat":
 		return _chair_exits.get(target, Vector3.INF)
+	if mode == "handle":
+		# Step closer than the general approach marker so the hands reach
+		# the frame. The door marker stays on the safe side of the swing.
+		var toward_panel := Vector3.LEFT if target == "approach_window" else Vector3.FORWARD
+		return _position(target) + toward_panel * 0.17
 	return _position(target)
 
 
 func _radius(mode: String, height: float) -> float:
+	if mode == "step":
+		return 0.25
+	if mode == "handle":
+		return HANDLE_RADIUS
 	if mode == "give":
 		return GIVE_REACH
-	if mode == "seat":
+	if mode == "seat" or mode == "aside":
 		return 0.078
 	if (mode == "take" or mode == "place") and height < _floor + 0.16:
 		return 0.73
@@ -446,11 +611,15 @@ func _in_reach(origin: Vector3, destination: Vector3, mode: String) -> bool:
 		return false
 	if mode == "take" or mode == "place":
 		return destination.y - origin.y <= 1.38 and _clear_reach(_flat(origin), destination)
+	if mode == "give":
+		return _clear_reach(_flat(origin), destination + Vector3.UP * HANDOFF_HEIGHT)
 	return true
 
 
 func _approach(actor: String, target: String, id: String, mode: String, token: int) -> bool:
 	var pupil = actors[actor]
+	if not _action_position(target, id, mode).is_finite():
+		return false
 	pupil.lower_hand()
 	if not await _get_up(actor, token):
 		return false
@@ -461,39 +630,76 @@ func _approach(actor: String, target: String, id: String, mode: String, token: i
 	while _current(actor, token) and elapsed < 27.0:
 		if mode == "take" and not _cannot_take(actor, target).is_empty():
 			return false
-		if mode == "place" and _holder(id) != actor:
+		if mode in ["place", "give"] and _holder(id) != actor:
+			return false
+		if mode == "give" and not _held_item(target).is_empty():
 			return false
 		var point := _action_position(target, id, mode)
 		if not point.is_finite():
 			return false
+		if mode == "handle" and target == "approach_window":
+			# The sash is wide enough for a second pupil on the other side.
+			# Leave the first pupil's position, task and stop state untouched.
+			for other: String in actors:
+				if other == actor:
+					continue
+				var occupied := _flat(actors[other].occupancy_position())
+				if occupied.distance_to(_flat(point)) < PASSING_DISTANCE + HANDLE_RADIUS:
+					point.z = 2.0 * _position("window").z - point.z
+					break
 
 		if pupil.is_standing():
 			var moved := not goal.is_finite() or _flat(goal).distance_to(_flat(point)) > 0.19
 			var needs_route: bool = moved or not pupil.is_walking()
+			if not pupil.is_walking() and _in_reach(pupil.global_position, point, mode):
+				pupil.stop_walking()
+				return true
 			if retry <= 0.0 and (needs_route or pupil.stalled_seconds > 0.38 or _blocked_ahead(actor)):
-				if not pupil.is_walking() and _in_reach(pupil.global_position, point, mode):
-					pupil.stop_walking()
-					return true
 				goal = point
 				var route := _plan(actor, _flat(pupil.global_position), point, mode)
+				if mode == "place" and route.is_empty() and no_route == 0.0 and _worktops.has(target):
+					route = _other_drop_route(actor, target, id, _flat(pupil.global_position))
+					goal = _deliveries[actor]["point"]
 				if route.is_empty():
 					pupil.stop_walking()
 					no_route += 0.28
-					if no_route > 2.0:
+					if no_route > 2.0 and (no_route > 5.0 or not _another_pupil_walking(actor)):
 						return false
 					retry = 0.28
 				else:
 					no_route = 0.0
 					pupil.set_route(route)
 					retry = 0.22
-			elif not pupil.is_walking() and _in_reach(pupil.global_position, point, mode):
-				return true
 
 		await get_tree().physics_frame
 		var delta := get_physics_process_delta_time()
 		elapsed += delta
 		retry -= delta
 	return false
+
+
+func _another_pupil_walking(actor: String) -> bool:
+	for other: String in actors:
+		if other != actor and actors[other].is_walking():
+			return true
+	return false
+
+
+func _other_drop_route(actor: String, target: String, id: String, origin: Vector2) -> PackedVector2Array:
+	# Free space near the middle of a desk may be beyond arm's reach. Keep
+	# the requested surface and let the world fit the item at an accessible edge.
+	var rect: Rect2 = _worktops[target]["rect"]
+	var corners := [rect.position, rect.end, Vector2(rect.position.x, rect.end.y), Vector2(rect.end.x, rect.position.y)]
+	corners.sort_custom(func(a: Vector2, b: Vector2): return origin.distance_squared_to(a) < origin.distance_squared_to(b))
+	for corner: Vector2 in corners:
+		var point: Vector3 = _world.place_near(target, id, Vector3(corner.x, 0.0, corner.y))
+		if not point.is_finite() or point.distance_to(_deliveries[actor]["point"]) < 0.04:
+			continue
+		var route := _plan(actor, origin, point, "place")
+		if not route.is_empty():
+			_deliveries[actor]["point"] = point
+			return route
+	return PackedVector2Array()
 
 
 func _build_map(colliders: Array) -> void:
@@ -522,10 +728,12 @@ func _build_map(colliders: Array) -> void:
 		elif id == "chair_4_1":
 			_chairs["max"] = Vector3(at.x, 0, at.z)
 		var footprint := Rect2(_flat(low), _flat(size))
-		if id == "teacher_desk" or id.begins_with("desk_"):
+		if id in ["teacher_desk", "robot_lab"] or id.begins_with("desk_"):
 			_worktops[id] = {"rect": footprint, "height": high.y}
+		if id == "door":
+			_door_index = _obstacles.size()
 		_obstacles.append({"rect": footprint, "low": low.y, "high": high.y})
-		_blocked.append(footprint.grow(CLEARANCE))
+		_blocked.append(Rect2() if id == "door" else footprint.grow(CLEARANCE))
 
 	var safe := WALK_AREA.grow(-CLEARANCE)
 	for x in range(_grid.region.size.x):
@@ -540,6 +748,31 @@ func _build_map(colliders: Array) -> void:
 						break
 			if solid:
 				_grid.set_point_solid(cell)
+	_sync_door()
+
+
+func _sync_door() -> void:
+	if _door_index < 0:
+		return
+	var box: AABB = _world.box_for("door")
+	var panel := Rect2(_flat(box.position), _flat(box.size))
+	var blocked := panel.grow(CLEARANCE)
+	if _blocked[_door_index] == blocked:
+		return
+	# Only restore cells we marked ourselves. The jambs and walls stay solid.
+	for cell: Vector2i in _door_cells:
+		_grid.set_point_solid(cell, false)
+	_door_cells.clear()
+	_blocked[_door_index] = blocked
+	_obstacles[_door_index]["rect"] = panel
+	var first := _cell(blocked.position)
+	var last := _cell(blocked.end)
+	for x in range(first.x, last.x + 1):
+		for z in range(first.y, last.y + 1):
+			var cell := Vector2i(x, z)
+			if _walkable(cell) and blocked.has_point(_grid.get_point_position(cell)):
+				_grid.set_point_solid(cell)
+				_door_cells.append(cell)
 
 
 func _spawn(id: String, label: String, desired: Vector2) -> void:
@@ -585,6 +818,9 @@ func _plan(actor: String, origin: Vector2, goal: Vector3, mode: String) -> Packe
 		var hint := _cell(target)
 		var radius := _radius(mode, goal.y)
 		var steps := ceili(radius / CELL) + 1
+		var item_action := mode == "take" or mode == "place"
+		var proximity := 2.30 if item_action or mode == "seat" or mode == "handle" else 1.65
+		var start_gap := origin.distance_to(_grid.get_point_position(start))
 		var best: float = INF
 		for x in range(hint.x - steps, hint.x + steps + 1):
 			for z in range(hint.y - steps, hint.y + steps + 1):
@@ -593,21 +829,36 @@ func _plan(actor: String, origin: Vector2, goal: Vector3, mode: String) -> Packe
 					continue
 				var point := _grid.get_point_position(cell)
 				var distance := point.distance_to(target)
-				if distance > radius - 0.025 or (mode == "take" and distance < 0.245):
+				if mode == "take" and distance < 0.245:
 					continue
-				if (mode == "take" or mode == "place") and not _clear_reach(point, goal):
-					continue
-				var proximity := 2.30 if mode in ["take", "place", "seat"] else 1.65
+				# This grid has no diagonals. Discard cells that cannot beat the
+				# best route even before testing arm clearance or running A*.
+				var offset := (cell - start).abs()
 				var cost_estimate := distance * proximity
-				if point.distance_to(origin) + cost_estimate >= best:
+				if start_gap + (offset.x + offset.y) * CELL + cost_estimate >= best:
+					continue
+				# A table edge can fall between grid cells. Finish with one short,
+				# collision-checked step instead of extending the pupil's reach.
+				var end := point
+				if distance > radius - 0.025:
+					if not item_action or distance > radius - 0.025 + CELL:
+						continue
+					end = target.move_toward(point, radius - 0.025)
+					if not WALK_AREA.grow(-CLEARANCE).has_point(end) or not _clear_walk(point, end, dynamic):
+						continue
+				if item_action and not _clear_reach(end, goal):
+					continue
+				if mode == "give" and not _clear_reach(end, goal + Vector3.UP * HANDOFF_HEIGHT):
 					continue
 				var candidate := _grid.get_point_path(start, cell)
 				if candidate.is_empty():
 					continue
-				var route_length := origin.distance_to(candidate[0]) + (candidate.size() - 1) * CELL
+				var route_length := start_gap + (candidate.size() - 1) * CELL
 				if route_length + cost_estimate < best:
 					best = route_length + cost_estimate
 					path = candidate
+					if end != point:
+						path.append(end)
 
 	for cell: Vector2i in overlays:
 		_grid.set_point_solid(cell, false)
@@ -633,6 +884,8 @@ func _blocked_ahead(actor: String) -> bool:
 	var pupil = actors[actor]
 	var origin := _flat(pupil.global_position)
 	var direction: Vector2 = pupil.walking_direction()
+	if _door_index >= 0 and _hits_rect(origin, origin + direction * 0.40, _blocked[_door_index]):
+		return true
 	for center: Vector2 in _moving_discs(actor):
 		var offset := center - origin
 		if offset.length_squared() < PASSING_LOOKAHEAD * PASSING_LOOKAHEAD and direction.dot(offset.normalized()) > 0.74:
@@ -758,6 +1011,7 @@ func _vector(values: Array) -> Vector3:
 func _physics_process(_delta: float) -> void:
 	if _world == null:
 		return
+	_sync_door()
 	for actor: String in actors:
 		actors[actor].has_payload = not _held_item(actor).is_empty()
 
@@ -766,7 +1020,6 @@ func _on_pupil_pose_updated(delta: float, actor: String) -> void:
 	var held := _held_item(actor)
 	if held.is_empty():
 		_payload_blends.erase(actor)
-		_pickup_worktops.erase(actor)
 		actors[actor].track_payload(Vector3.INF, Vector3.ONE * 0.10)
 	else:
 		_update_payload(actor, held, delta)
@@ -822,9 +1075,9 @@ func _update_payload(actor: String, id: String, delta: float) -> void:
 	pupil.set_payload_frame(size, float(_prop_turn.get(id, 0.0)), fresh)
 
 	var attached := not placing and float(blend["elapsed"]) >= PICKUP_SECONDS
-	var drop_table: Dictionary = _drop_worktops.get(actor, {})
 	if placing:
 		var move: Dictionary = _placements[actor]
+		var drop_table: Dictionary = _worktops.get(move["target"], {})
 		move["elapsed"] = float(move["elapsed"]) + delta
 		var t := smoothstep(0.0, PLACE_SECONDS, float(move["elapsed"]))
 		var start: Transform3D = move["from"]
@@ -839,35 +1092,28 @@ func _update_payload(actor: String, id: String, delta: float) -> void:
 		var basis: Basis = pupil.payload_basis()
 		var base: Vector3 = pupil.carry_anchor.global_position - basis.y * size.y * 0.5
 		var target := Transform3D(basis, base)
-		var pickup_table: Dictionary = _pickup_worktops.get(actor, {})
-		var lift_at_source := _worktop_lift(target, size, pickup_table, TABLE_CLEARANCE)
-		var lift := maxf(lift_at_source, _worktop_lift(target, size, drop_table, TABLE_CLEARANCE))
+		var lift := _carry_lift(target, size, TABLE_CLEARANCE)
 		pupil.lift_payload(lift)
 		target.origin.y += lift
 		if attached:
 			model.global_transform = target
-			if not pickup_table.is_empty() and _worktop_gap(target, size, pickup_table) >= TABLE_LEAD:
-				_pickup_worktops.erase(actor)
 		else:
 			# Blend in the pupil frame so translation and turns never trail behind.
 			var source: Transform3D = blend["from"]
 			var t := smoothstep(0.0, PICKUP_SECONDS, float(blend["elapsed"]))
 			var pickup := (frame * source).interpolate_with(target, t)
-			pickup.origin.y += maxf(
-				_worktop_lift(pickup, size, pickup_table, TABLE_CLEARANCE * t),
-				_worktop_lift(pickup, size, drop_table, TABLE_CLEARANCE * t),
-			)
+			pickup.origin.y += _carry_lift(pickup, size, TABLE_CLEARANCE * t)
 			model.global_transform = pickup
 	pupil.track_payload(model.global_position + model.global_basis.y * size.y * 0.5, size, model.global_basis, attached)
 
 
-func _pickup_worktop(pose: Transform3D, size: Vector3) -> Dictionary:
-	for id: String in _worktops:
-		var table: Dictionary = _worktops[id]
-		var height: float = table["height"]
-		if absf(_payload_lowest_y(pose, size) - height) < 0.044 and _worktop_gap(pose, size, table) <= 0.001:
-			return table
-	return {}
+func _carry_lift(pose: Transform3D, size: Vector3, clearance: float) -> float:
+	# A pupil may receive a box while seated, or carry it past a third desk.
+	# Neither desk is necessarily the pickup or drop-off surface.
+	var lift := 0.0
+	for table: Dictionary in _worktops.values():
+		lift = maxf(lift, _worktop_lift(pose, size, table, clearance))
+	return lift
 
 
 func _payload_lowest_y(pose: Transform3D, size: Vector3) -> float:

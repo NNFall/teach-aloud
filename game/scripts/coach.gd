@@ -145,11 +145,12 @@ func _request_is_current() -> bool:
 
 
 func _scene_context() -> Dictionary:
-	var slide: Dictionary = _game.slides.context()
+	var at_bench: bool = _game.session.has_method("in_demo") and _game.session.in_demo()
+	var slide: Dictionary = {} if at_bench else _game.slides.context()
 	var title := _line(slide.get("title"), 84) if slide.get("active", false) else ""
 	return {
 		"holding": _line(_game.world.held_by("teacher"), 48),
-		"pointed": _line(_game.interaction.pointed, 48),
+		"pointed": "robot_lab" if at_bench else _line(_game.interaction.pointed, 48),
 		"slide": title,
 		"active_student": _line(_game.session.active_student, 8),
 		"showing": bool(_game.interaction.showing),

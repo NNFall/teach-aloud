@@ -11,6 +11,7 @@ const WORDS_FILE := "user://practice-words.json"
 const PRACTICE_TOPICS := {
 	"hello": ["today", "question", "answer", "try", "first", "greet", "start", "ready", "name"],
 	"box": ["pick up", "cardboard box", "corner", "tool", "first", "bring", "put", "desk", "box", "move"],
+	"window": ["window", "open", "close", "cold", "warm", "air", "room", "temperature"],
 	"cube": ["turn", "colourful", "try", "mean", "first", "hold", "show", "side", "colour", "color"],
 	"lesson": ["question", "answer", "first", "tool", "try", "turn", "pick up", "corner", "today"],
 }
@@ -29,6 +30,9 @@ var ui
 var voice
 var interaction
 var practice_guide: Node
+var robot_demo: Node
+var window_station: Node
+var _saved_lesson: Dictionary = {}
 
 var _test_commands
 var _clarifications: Dictionary = {}
@@ -91,10 +95,9 @@ func submit_text(input: String) -> void:
 	if not addressee.is_empty():
 		active_student = addressee
 	var context := get_context()
-	var mode := _attempt_mode(text)
-	_has_hint = false
-	_remember("teacher", text, active_student, mode, "text")
 	if _test_mode:
+		_remember("teacher", text, active_student, _attempt_mode(text), "text")
+		_has_hint = false
 		_test_text(text, context, active_student)
 		return
 	_send_text(text, context, "text", slides.image_base64() if _about_slide(text) else "")
@@ -111,6 +114,9 @@ func start_recording(pointer: bool = false) -> void:
 	if not _accept_input():
 		return
 	stop_response_audio()
+	if voice.has_method("set_next_speech_settings"):
+		var speaker := active_student if bool(options.get("voice", true)) and voice.can_speak else ""
+		voice.set_next_speech_settings(speaker, clampf(float(options.get("speed", 1.0)), 0.25, 1.5))
 	voice.start_recording(pointer)
 
 
@@ -119,7 +125,10 @@ func finish_recording() -> void:
 		return
 	var context := get_context()
 	_queued_turn = {"kind": "audio", "actor": active_student}
-	voice.finish_recording(context)
+	if _pointed_slide():
+		voice.finish_recording(context, slides.image_base64())
+	else:
+		voice.finish_recording(context)
 	if voice.recording:
 		_queued_turn.clear()
 
@@ -147,6 +156,11 @@ func cancel_service_requests() -> void:
 
 
 func tick() -> void:
+	for actor: String in _plans.keys():
+		var plan: Dictionary = _plans.get(actor, {})
+		if plan.has("waiting_for") and not world.opening_in_motion(plan.waiting_for):
+			plan.erase("waiting_for")
+			_continue_plan(actor)
 	if _replies.is_empty() or _awaiting_voice():
 		return
 	var next: Dictionary = _replies.pop_front()
@@ -161,7 +175,7 @@ func give_floor() -> void:
 	var actor := active_student
 	# Asking the pupil a new question ends any earlier request for a reference.
 	_clarifications.erase(actor)
-	var page: Dictionary = slides.context()
+	var page: Dictionary = {} if in_demo() else slides.context()
 	students.set_hand(actor, true)
 	if not _test_mode:
 		if bool(page.get("active", false)):
@@ -170,7 +184,7 @@ func give_floor() -> void:
 				ui.notify("Не удалось подготовить изображение слайда.", 5.0)
 				return
 			var index := int(page.get("index", 1))
-			_slide_request = {"actor": actor, "index": index, "revision": int(slides.get("deck_revision"))}
+			_slide_request = {"actor": actor, "index": index, "revision": int(slides.get("deck_revision")), "focus": _focus_revision()}
 			voice.analyze_slide(image, index)
 		else:
 			var context := get_context()
@@ -185,6 +199,9 @@ func give_floor() -> void:
 
 
 func _test_question(actor: String, page: Dictionary) -> void:
+	if in_demo():
+		_deliver(actor, robot_demo.practice_question(), "question")
+		return
 	if bool(page.get("active", false)):
 		_deliver(actor, str(page.get("question", SLIDES.DEFAULT_QUESTION)), "question")
 		return
@@ -208,6 +225,38 @@ func mark_hint_used() -> void:
 	_has_hint = true
 	if is_instance_valid(practice_guide) and practice_guide.has_method("mark_course_hint"):
 		practice_guide.mark_course_hint()
+
+
+func in_demo() -> bool:
+	return is_instance_valid(robot_demo) and (robot_demo.active or robot_demo.projecting)
+
+
+func set_demo_context(entering: bool) -> void:
+	# A detour to the test bench mustn't finish a map task or leak a prompt
+	# or a pending reference into the next exchange.
+	if entering:
+		_saved_lesson = {
+			"history": _current_lesson.duplicate(true), "hints": _has_hint,
+			"event": _last_teacher_event.duplicate(true), "pending": _clarifications.duplicate(true),
+			"words": _practice_words.duplicate(), "student": active_student,
+			"reply": _latest_reply.duplicate(true),
+			"replay": voice.take_replay() if voice.has_method("take_replay") else {}
+		}
+		_latest_reply.clear()
+		begin_practice()
+	elif not _saved_lesson.is_empty():
+		_current_lesson = _saved_lesson.history
+		_has_hint = _saved_lesson.hints
+		_last_teacher_event = _saved_lesson.event
+		_clarifications = _saved_lesson.pending
+		_practice_words.assign(_saved_lesson.words)
+		active_student = _saved_lesson.student
+		_latest_reply = _saved_lesson.reply
+		if not _saved_lesson.replay.is_empty():
+			voice.restore_replay(_saved_lesson.replay)
+		_saved_lesson.clear()
+		ui.hide_speech()
+		practice_started.emit()
 
 
 func begin_practice() -> void:
@@ -298,7 +347,7 @@ func listening_state() -> Array:
 
 
 func busy() -> bool:
-	return not _speech.is_empty() or not _queued_turn.is_empty() or not _slide_request.is_empty() or students.is_busy(active_student)
+	return not _speech.is_empty() or not _queued_turn.is_empty() or not _slide_request.is_empty() or students.is_busy(active_student) or _plans.has(active_student)
 
 
 func thinking() -> bool:
@@ -334,7 +383,7 @@ func get_context() -> Dictionary:
 	var cue := ""
 	if is_instance_valid(practice_guide) and practice_guide.has_method("course_cue"):
 		cue = practice_guide.course_cue()
-	return {
+	var context := {
 		"active_student": active_student,
 		"practice_words": _practice_words.duplicate() if cue.is_empty() else [],
 		"practice_goal": cue,
@@ -345,6 +394,26 @@ func get_context() -> Dictionary:
 		"visible_items": visible, "slide": slides.context(), "history": _current_lesson.duplicate(),
 		"pending": _clarifications.get(active_student, {}), "recent_event": _last_teacher_event,
 	}
+	if is_instance_valid(window_station):
+		context["room_air"] = window_station.facts()
+	if in_demo():
+		context["robot_demo"] = robot_demo.scene_facts()
+		context["slide"] = {"active": false}
+		if robot_demo.active:
+			context["selected"] = "robot_lab"
+			context["pointed"] = ""
+	elif _pointed_slide():
+		# The mouse is over the slide. A prop behind it is not being indicated.
+		context["selected"] = ""
+		context["pointed"] = ""
+		context["showing"] = false
+	elif is_instance_valid(robot_demo) and interaction.selected() == "robot_lab":
+		context["robot_demo"] = robot_demo.scene_facts()
+	# A marker can stay visible behind us. It must not replace the object
+	# currently indicated by the teacher in the physical room.
+	if not _pointed_slide() and (interaction.showing or interaction.selected() not in ["board", "laptop"]):
+		context["slide"].erase("detail")
+	return context
 
 
 func _require_service() -> bool:
@@ -378,6 +447,10 @@ func _connection_notice(message: String) -> void:
 func _send_text(text: String, context: Dictionary, kind: String, image: String = "") -> void:
 	stop_response_audio()
 	_queued_turn = {"kind": kind, "text": text, "actor": active_student}
+	if kind == "text":
+		# Only a confirmed turn should advance the exercise. A request to
+		# repeat might arrive here before we know that it is a replay.
+		_queued_turn["attempt"] = _attempt_mode(text)
 	voice.send_text(text, context, image)
 
 
@@ -389,22 +462,36 @@ func _accept_input() -> bool:
 
 
 func _called_student(text: String) -> String:
-	var lower := text.to_lower().strip_edges()
-	if lower.contains("leo") and lower.contains("max"):
+	var lower := text.to_lower().replace("’", "'").strip_edges()
+	var greeting := RegEx.create_from_string("^(?:(?:hi|hello|hey|please|good (?:morning|afternoon|evening))[, ]+)+")
+	lower = greeting.sub(lower, "")
+	var names := RegEx.create_from_string("^(?:leo|max)(?:\\s*[,]?\\s*(?:and|&)\\s+|,\\s*)(?:leo|max)\\b")
+	if names.search(lower) != null:
 		return ""
-	for actor in ["leo", "max"]:
-		if lower.begins_with(actor + " is ") or lower.begins_with(actor + " has ") or lower.begins_with(actor + " was "):
-			continue
-		if lower == actor or lower.begins_with(actor + ",") or lower.begins_with(actor + " ") or lower.begins_with(actor + ":"):
-			return actor
-	return ""
+	var prefix := RegEx.create_from_string("^(leo|max)(?:$|[,:!?.]|\\s+)")
+	var first := prefix.search(lower)
+	if first != null:
+		var rest := lower.substr(first.get_string(1).length())
+		var narration := RegEx.create_from_string("^\\s+(?:is|was|has|had|wants|says|said|took|opened|closed|holds|told|asked|likes|needs|did|picked|puts|gave|gives|tells|looks|brings|takes)\\b")
+		if narration.search(rest) == null:
+			return first.get_string(1)
+	var last := RegEx.create_from_string(",\\s*(leo|max)[!?.]*$").search(lower)
+	return last.get_string(1) if last != null else ""
+
+
+func _focus_revision() -> int:
+	return int(slides.focus_revision) if slides.has_method("pointer_visible") else -1
+
+
+func _pointed_slide() -> bool:
+	return not in_demo() and slides.has_method("pointer_visible") and slides.active and slides.enlarged and slides.pointer_visible()
 
 
 func _about_slide(text: String) -> bool:
-	if not bool(slides.context().get("active", false)):
+	if in_demo() or not bool(slides.context().get("active", false)):
 		return false
 	var phrase := text.to_lower()
-	return phrase.contains("this slide") or phrase.contains("on the slide") or phrase.contains("on the screen") or phrase.contains("this picture")
+	return _pointed_slide() or phrase.contains("this slide") or phrase.contains("on the slide") or phrase.contains("on the screen") or phrase.contains("this picture")
 
 
 func _receive_turn(data: Dictionary) -> void:
@@ -433,9 +520,6 @@ func _receive_turn(data: Dictionary) -> void:
 		ui.notify("Слышна только часть фразы. Скажи её целиком ещё раз.", 5.0)
 		_respond(actor, str(data.get("speech", "Could you finish that?")), [], "cloud")
 		return
-	if transcribed:
-		_remember("teacher", input, actor, _attempt_mode(input), "voice")
-		_has_hint = false
 	var spoken := str(data.get("speech", "")).strip_edges()
 	var kind := str(request["kind"])
 	if kind == "hint" or kind == "question":
@@ -444,14 +528,27 @@ func _receive_turn(data: Dictionary) -> void:
 		_deliver(actor, spoken, kind)
 		return
 	var actions: Variant = data.get("actions", [])
+	if data.get("repeat_previous", false) == true:
+		# An explicit replay is never an instruction. Keep the last question
+		# and the request that led to it together, even across many replays.
+		var last: Dictionary = {} if _current_lesson.is_empty() else _current_lesson.back()
+		if not actions is Array or not actions.is_empty() or last.get("role") != "student" or last.get("actor") != actor or last.get("text") != spoken:
+			ui.notify("Не удалось повторить эту реплику. Нажми J, чтобы переслушать последнюю запись.", 5.0)
+			return
+		_remember("teacher", input, actor, "repeat", "voice" if transcribed else "text")
+		_deliver(actor, spoken, "repeat", true)
+		return
+	if transcribed:
+		_remember("teacher", input, actor, _attempt_mode(input), "voice")
+		_has_hint = false
+	elif kind == "text":
+		_remember("teacher", str(request.get("text", input)), actor, request.get("attempt", "independent"), "text")
+		_has_hint = false
 	if actions is Array and actions.is_empty() and _needs_reference(input, spoken):
 		_clarifications[actor] = {"question": spoken, "request": input}
 	else:
 		_clarifications.erase(actor)
-	if actions is Array and actions.is_empty() and data.get("repeat_previous", false):
-		_deliver(actor, spoken, "cloud", true)
-	else:
-		_respond(actor, spoken, actions, "cloud")
+	_respond(actor, spoken, actions, "cloud")
 
 
 func _needs_reference(request: String, reply: String) -> bool:
@@ -481,7 +578,7 @@ func _respond(actor: String, speech: String, actions: Variant, mode: String) -> 
 		_deliver(actor, speech, mode)
 		return
 	var only_stop: bool = actions.size() == 1 and str(actions[0]["verb"]) == "stop"
-	if students.is_busy(actor) and not only_stop:
+	if (students.is_busy(actor) or _plans.has(actor)) and not only_stop:
 		ui.notify("Ученик ещё выполняет предыдущее действие.", 5.0)
 		return
 	_plans[actor] = {"actions": actions.duplicate(true), "remaining": actions.duplicate(true), "speech": speech, "mode": mode}
@@ -534,15 +631,20 @@ func _continue_plan(actor: String) -> void:
 		if verb in ["open", "close"] and world.is_openable(id) and not bool(first.get("approached", false)):
 			first["approached"] = true
 			var handle: String = world.open_approach_id(id)
-			var actor_pos: Vector3 = students.actors[actor].global_position
-			if actor_pos.distance_to(world.target_position(handle)) > 0.62:
-				students.execute(actor, [{"verb": "move", "object": "", "target": handle}])
-				return
+			students.execute(actor, [{"verb": "move", "object": "", "target": handle}])
+			return
 		remaining.pop_front()
 		var error := _scene_action(first)
 		if not error.is_empty():
 			_finish_plan(actor, false, error)
 			return
+		if verb in ["open", "close"]:
+			var action_index: int = plan.actions.size() - remaining.size() - 1
+			var moved: bool = world.opening_in_motion(id)
+			plan.actions[action_index]["changed"] = moved
+			if moved:
+				plan["waiting_for"] = id
+				return
 	_finish_plan(actor, true, "")
 
 
@@ -611,7 +713,8 @@ func _receive_analysis(data: Dictionary) -> void:
 
 func _current_slide_request(request: Dictionary) -> bool:
 	return slides.active and int(slides.get("deck_revision")) == int(request["revision"]) \
-		and int(slides.context().get("index", 0)) == int(request["index"])
+		and int(slides.context().get("index", 0)) == int(request["index"]) \
+		and int(request.get("focus", -1)) == _focus_revision()
 
 
 func _deliver(actor: String, raw_text: String, mode: String, repeat_previous := false) -> void:
@@ -630,6 +733,8 @@ func _awaiting_voice() -> bool:
 
 
 func _deliver_now(actor: String, text: String, mode: String, repeat_previous := false) -> void:
+	if mode == "question":
+		students.set_hand(actor, false)
 	_latest_reply.clear()
 	ui.hide_speech()
 	_remember("hint" if mode == "hint" else "student", text, actor, mode)
@@ -723,12 +828,12 @@ func _remember(role: String, text: String, actor: String, mode: String, input: S
 	var row := {"role": role, "text": text, "actor": actor, "mode": mode, "time": int(Time.get_unix_time_from_system())}
 	if not input.is_empty():
 		row["input"] = input
-	if role in ["teacher", "recognition"]:
+	if role in ["teacher", "recognition"] and mode != "repeat":
 		_attempts.push_back(row)
 	history.push_back(row)
 	if history.size() > HISTORY_LIMIT:
 		history.pop_front()
-	if role in ["teacher", "student"] and mode != "recognition":
+	if role in ["teacher", "student"] and mode not in ["recognition", "repeat"]:
 		_current_lesson.push_back(row)
 		if _current_lesson.size() > 12:
 			_current_lesson.pop_front()

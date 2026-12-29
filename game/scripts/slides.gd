@@ -12,24 +12,25 @@ const SCREEN_IDS = ["board", "laptop"]
 const IMPORT_MAX_EDGE = 1920
 const ANALYSIS_MAX_EDGE = 960
 const DEFAULT_QUESTION = "What can you tell us about this slide?"
+const ROVER := preload("res://assets/slides/rover_diagrams.gd")
 const DEMO = [
 	{
-		"path": "res://assets/slides/slide-1.png",
+		"diagram": ROVER.PARTS,
 		"title": "Детали робота",
-		"description": "A robot base with a circuit board, two loose wheels and two loose motors.",
-		"question": "What parts can you see?",
+		"description": "A head with two round sensors sits above a white robot base. There is a loose wheel on each side.",
+		"question": "What parts do we need?",
 	},
 	{
-		"path": "res://assets/slides/slide-2.png",
+		"diagram": ROVER.WHEELS,
 		"title": "Установка колёс",
-		"description": "The motors are on the robot base. Two arrows point from the wheels to the motor shafts.",
-		"question": "What will you do with the wheels?",
+		"description": "The head is on the base. Two arrows show where to fit the wheels onto the axles.",
+		"question": "Where do the wheels go?",
 	},
 	{
-		"path": "res://assets/slides/slide-3.png",
+		"diagram": ROVER.MOTION,
 		"title": "Робот едет",
-		"description": "The wheels are attached. A large arrow points forward above the assembled robot.",
-		"question": "Which way will the robot go?",
+		"description": "A side view shows the robot with its green light on. The wheel turns and the robot moves to the right.",
+		"question": "Which way is the robot moving?",
 	},
 ]
 
@@ -39,6 +40,13 @@ var deck_revision: int = 0
 var _slides: Array = []
 var _index: int = 0
 var _current_image: Image
+var _slide_texture: ImageTexture
+var _broadcast: Texture2D
+var _pointer := Vector2.INF
+var _pointed_picture: Image
+var _pointed_note := {}
+var enlarged := false
+var focus_revision := 0
 var _front_material: StandardMaterial3D
 var _surfaces: Array[Dictionary] = []
 var _picker: FileDialog
@@ -70,6 +78,11 @@ func set_active(value: bool) -> void:
 	if active == value:
 		return
 	active = value
+	if not active:
+		enlarged = false
+		if pointer_visible():
+			_clear_mark()
+			_display_surfaces()
 	_update_visibility()
 	_emit_current()
 
@@ -136,33 +149,90 @@ func reset_demo() -> void:
 		feedback.emit("Открыты демонстрационные слайды. Удалить сохранённую подборку не удалось.")
 
 
+func picture() -> Texture2D:
+	return _front_material.albedo_texture if active and _broadcast == null else null
+
+
+func pointer_visible() -> bool:
+	return _pointer.is_finite() and _pointed_picture != null
+
+
+func _clear_mark() -> void:
+	# Page and deck changes also pass through here. Only the current
+	# illustration (including its marker) survives a camera broadcast.
+	_slide_texture = null
+	focus_revision += 1
+	_pointer = Vector2.INF
+	_pointed_picture = null
+	_pointed_note.clear()
+
+
+func point_at(uv: Vector2) -> void:
+	if not active or _broadcast != null or _current_image == null:
+		return
+	_clear_mark()
+	if uv.is_finite():
+		_pointer = uv.clamp(Vector2.ZERO, Vector2.ONE)
+		_pointed_picture = preload("res://scripts/slide_pointer.gd").mark(_current_image, _pointer)
+		var page: Dictionary = _slides[_index]
+		if page.has("diagram"):
+			var detail := ROVER.detail_at(page.diagram, _pointer)
+			if not detail.is_empty():
+				_pointed_note["detail"] = detail
+	_display_surfaces()
+	_emit_current()
+
+
+func point_from_camera(camera: Camera3D) -> bool:
+	if not active or _current_image == null or _broadcast != null:
+		return false
+	var centre := camera.get_viewport().get_visible_rect().get_center()
+	var hit: Vector2 = preload("res://scripts/slide_pointer.gd").hit(camera, centre, _surfaces, _current_image.get_size())
+	if not hit.is_finite():
+		return false
+	point_at(hit)
+	return true
+
+
 func context() -> Dictionary:
 	var slide: Dictionary = _slides[_index] if not _slides.is_empty() else {}
-	return {
-		"active": active,
+	var info := {
+		"active": active and _broadcast == null,
 		"index": _index + 1,
 		"total": _slides.size(),
 		"title": slide.get("title", ""),
 		"description": slide.get("description", ""),
 		"question": slide.get("question", DEFAULT_QUESTION),
 	}
+	if info.active and pointer_visible():
+		info["pointer"] = [roundi(_pointer.x * 100), roundi(_pointer.y * 100)]
+		info.merge(_pointed_note, true)
+	return info
 
 
 func image_base64() -> String:
-	if not active or _current_image == null:
+	if not active or _current_image == null or _broadcast != null:
 		return ""
-	var image: Image = _current_image.duplicate()
+	var image: Image = (_pointed_picture if pointer_visible() else _current_image).duplicate()
 	if image.is_compressed() and image.decompress() != OK:
 		return ""
 	image.clear_mipmaps()
-	_fit_image(image, ANALYSIS_MAX_EDGE)
+	# Built-in diagrams are opaque 1440 × 810. Halve them exactly for a
+	# compact PNG with the voice turn. Keep finer text in imported slides.
+	if _slides[_index].has("diagram"):
+		image.resize(720, 405, Image.INTERPOLATE_BILINEAR)
+		image.convert(Image.FORMAT_RGB8)
+	else:
+		_fit_image(image, ANALYSIS_MAX_EDGE)
 	return Marshalls.raw_to_base64(image.save_png_to_buffer())
 
 
 func set_analysis(index: int, description: String, question: String) -> void:
 	if _slides.is_empty() or index != _index + 1:
 		return
-	var slide: Dictionary = _slides[_index]
+	# A comment on a highlighted detail belongs only to that marker. Never
+	# save it as the general description of an imported slide.
+	var slide: Dictionary = _pointed_note if pointer_visible() else _slides[_index]
 	var details = description.strip_edges()
 	var prompt = question.strip_edges().replace("\r", " ").replace("\n", " ")
 	var question_end = prompt.find("?")
@@ -172,7 +242,7 @@ func set_analysis(index: int, description: String, question: String) -> void:
 		slide["description"] = details.left(1000)
 	if not prompt.is_empty() and prompt.length() <= 180:
 		slide["question"] = prompt if prompt.ends_with("?") else prompt.trim_suffix(".") + "?"
-	if _deck_id == _saved_id and not _saved_id.is_empty() and not _save_deck():
+	if not pointer_visible() and _deck_id == _saved_id and not _saved_id.is_empty() and not _save_deck():
 		feedback.emit("Описание открыто. Сохранить его для следующего запуска не удалось.")
 
 
@@ -316,24 +386,44 @@ func _quad(corners: PackedVector3Array, fit: Vector2, offset: Vector3) -> ArrayM
 
 
 func _refresh_slide() -> void:
+	_clear_mark()
 	_current_image = null
 	if not _slides.is_empty():
-		var path: String = _slides[_index]["path"]
-		if path.begins_with("res://") and ResourceLoader.exists(path):
-			var texture = ResourceLoader.load(path) as Texture2D
-			if texture != null:
-				_current_image = texture.get_image()
+		var page: Dictionary = _slides[_index]
+		if page.has("diagram"):
+			_current_image = ROVER.render(page.diagram)
 		else:
 			var image = Image.new()
-			if image.load(path) == OK:
+			if image.load(page.path) == OK:
 				_current_image = image
 		if _current_image == null or _current_image.is_empty():
 			_current_image = null
 			feedback.emit("Не удалось открыть текущий слайд.")
 
-	if _current_image != null:
-		_front_material.albedo_texture = ImageTexture.create_from_image(_current_image)
-		var aspect = float(_current_image.get_width()) / _current_image.get_height()
+	_display_surfaces()
+	_emit_current()
+
+
+func broadcast(feed: Texture2D) -> void:
+	# Both screens share one GPU texture. Keep the underlying deck, selection
+	# and on/off state intact so ending the demonstration is reversible.
+	_broadcast = feed
+	_display_surfaces()
+	_emit_current()
+
+
+func _display_surfaces() -> void:
+	var source: Texture2D = _broadcast
+	if source == null and _current_image != null:
+		if _slide_texture == null:
+			var preview: Image = (_pointed_picture if pointer_visible() else _current_image).duplicate()
+			preview.generate_mipmaps()
+			_slide_texture = ImageTexture.create_from_image(preview)
+		source = _slide_texture
+	if source != null:
+		_front_material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC if _broadcast == null else BaseMaterial3D.TEXTURE_FILTER_LINEAR
+		_front_material.albedo_texture = source
+		var aspect = float(source.get_width()) / maxf(1, source.get_height())
 		for surface in _surfaces:
 			var screen_aspect: float = surface["aspect"]
 			var fit = Vector2(minf(1.0, aspect / screen_aspect), minf(1.0, screen_aspect / aspect))
@@ -342,11 +432,10 @@ func _refresh_slide() -> void:
 	else:
 		_front_material.albedo_texture = null
 	_update_visibility()
-	_emit_current()
 
 
 func _update_visibility() -> void:
-	var showing = active and _current_image != null
+	var showing = _broadcast != null or (active and _current_image != null)
 	for surface in _surfaces:
 		surface["backing"].visible = showing
 		surface["front"].visible = showing

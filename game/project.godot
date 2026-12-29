@@ -3,6 +3,7 @@ config_version=5
 [application]
 
 config/name="Teach Aloud"
+config/version="0.6.0-preview"
 config/icon="res://assets/branding/teach-aloud.svg"
 config/description="English Classroom Simulator"
 config/use_custom_user_dir=true

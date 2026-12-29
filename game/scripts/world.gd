@@ -1,5 +1,8 @@
 extends Node3D
 
+signal item_placed(id: String, pos: Vector3)
+signal opening_changed(id: String, opened: bool)
+
 const ROOM_DIR := "res://assets/room/"
 const ROOM_LAYOUT := ROOM_DIR + "layout.json"
 const LIGHTING := preload("res://scripts/lighting.gd")
@@ -23,6 +26,9 @@ const TARGET_INFO := {
 	"corner_2": ["back right corner", "far right corner", "corner by the cabinet", "corner", "corner 2"],
 	"corner_3": ["back left corner", "rear window corner", "corner", "corner 3"],
 	"corner_4": ["back right corner", "corner", "corner 4"],
+	"robot_lab": ["robot test bench", "robot table", "test track", "robot station"],
+	"printer": ["3D printer", "printer"],
+	"kit_shelf": ["kit shelf", "shelf with kits"],
 	"board": ["board", "whiteboard", "screen"],
 	"laptop": ["laptop", "computer", "my laptop"],
 	"leo": ["Leo"],
@@ -141,9 +147,12 @@ func release_item(id: String, pos: Vector3) -> void:
 		return
 	var entry: Dictionary = items[id]
 	var node: Node3D = entry["node"]
+	var placed := not str(entry["holder"]).is_empty()
 	node.global_transform = Transform3D(Basis.IDENTITY, pos)
 	entry["holder"] = ""
 	_set_item_collision(entry, true)
+	if placed:
+		item_placed.emit(id, pos)
 
 
 func transfer_item(id: String, from: String, to: String) -> bool:
@@ -228,7 +237,7 @@ func describe_items() -> Array:
 		var pos := target_position(id)
 		result.push_back({
 			"id": id, "label": entry["label"], "aliases": entry["aliases"],
-			"holder": entry["holder"], "position": vector_json(pos), "surface": _surface_at(pos),
+			"holder": entry["holder"], "position": vector_json(pos), "surface": _surface_at(pos) if entry["holder"] == "" else "",
 		})
 	return result
 
@@ -363,6 +372,12 @@ func _set_item_collision(entry: Dictionary, enabled: bool) -> void:
 
 
 func _surface_at(pos: Vector3) -> String:
+	# A corner is a more useful answer than the underlying floor. Coordinates
+	# alone are insufficient to locate an item carried past the corner.
+	if pos.y < .06:
+		var corner := corner_at(pos)
+		if not corner.is_empty():
+			return corner
 	for id: String in _surfaces:
 		var area: AABB = _surfaces[id]
 		if area.grow(0.025).has_point(pos):
@@ -480,6 +495,7 @@ func set_open(id: String, value: bool) -> bool:
 	_door_motion = create_tween().set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 	_door_motion.set_process_mode(Tween.TWEEN_PROCESS_PHYSICS)
 	_door_motion.tween_method(_apply_door_angle, _door.rotation.y, angle, 0.68)
+	opening_changed.emit("door", value)
 	return true
 
 
@@ -505,7 +521,13 @@ func _set_window_open(value: bool) -> bool:
 	var angle := deg_to_rad(float(_window_def.get("angle", 24.0)))
 	_window_motion = create_tween().set_trans(Tween.TRANS_SINE).set_ease(Tween.EASE_IN_OUT)
 	_window_motion.tween_method(_apply_window_angle.bind(axis), 0.0 if value else angle, angle if value else 0.0, 0.60)
+	opening_changed.emit("window", value)
 	return true
+
+
+func opening_in_motion(id: String) -> bool:
+	var motion := _door_motion if id == "door" else _window_motion
+	return motion != null and motion.is_running()
 
 
 func _apply_window_angle(value: float, axis: Vector3) -> void:

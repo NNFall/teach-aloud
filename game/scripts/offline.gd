@@ -732,6 +732,24 @@ func _result(reply: String, actions: Array[Dictionary] = [], pending_value: Dict
 
 
 func _conversation(phrase: String, context: Dictionary) -> Dictionary:
+	# Diagram labels are part of the authored scene, so the no-service
+	# test fixture can answer these without an image recognition service.
+	var page: Dictionary = context.get("slide", {})
+	if page.get("active", false) and page.has("pointer") and page.has("detail"):
+		if phrase in ["what am i pointing at", "what am i pointing to", "what is this", "what is that", "what is inside this circle"]:
+			return _result("It's %s." % page.detail)
+	# The --no-service classroom fixture reads the same simulated instrument.
+	var air: Dictionary = context.get("room_air", {})
+	if air.is_empty():
+		for target in context.get("targets", []):
+			if target is Dictionary and target.get("id") == "window":
+				air = {"draft": target.get("open", false)}
+	if phrase in ["are you cold", "is it cold", "is it cold here", "is it cold in here", "do you feel cold"]:
+		return _result("Yes, I feel cold." if int(air.get("temperature_c", 23)) <= 19 else "No, I'm fine.")
+	if phrase in ["how is the air", "is there a draft", "is there a draught", "feel a breeze"]:
+		return _result("I feel a breeze." if air.get("draft", false) else "The air is still.")
+	if phrase in ["what is the temperature", "what's the temperature", "whats the temperature", "how warm is it"]:
+		return _result("It's %d degrees." % int(air.get("temperature_c", 23)))
 	if phrase.begins_with("good morning "):
 		return _result("Good morning, teacher.")
 	if phrase.begins_with("good afternoon "):

@@ -36,7 +36,7 @@ const MINI_LESSONS := [
 		"lesson": "Попроси ученика перенести синюю коробку и задай вопрос о поручении.",
 		"prompts": [
 			["Дай поручение", "Попроси ученика перенести синюю коробку на учительский стол."],
-			["Задай вопрос", "Дождись результата. Спроси, куда ученик поставил коробку или нужна ли ему помощь."],
+			["Задай вопрос", "Спроси ученика, куда он поставил коробку или трудно ли было её нести."],
 		],
 	},
 	{
@@ -46,6 +46,16 @@ const MINI_LESSONS := [
 		"prompts": [
 			["Покажи кубик", "Возьми его на E и зажми ПКМ. Скажи, что это за предмет."],
 			["Объясни поворот", "Поверни грань на T и скажи, что сделал."],
+		],
+	},
+	{
+		"title": "Проветри класс",
+		"topic": "window",
+		"lesson": "Попроси открыть окно, спроси о воздухе или температуре и попроси закрыть окно.",
+		"prompts": [
+			["Впусти свежий воздух", "Попроси ученика открыть окно."],
+			["Как в классе?", "Спроси, не холодно ли ученику. Можно спросить о воздухе или температуре."],
+			["Пора закрыть окно", "Попроси ученика закрыть окно."],
 		],
 	},
 ]
@@ -58,8 +68,16 @@ var _collapsed := false
 var _question_actor := ""
 var _box_poll := 0.0
 var _lesson_index := 0
+# Brackets change the preview; only completed tasks change the earned count.
 var _mini_step := 0
 var _mini_turns := 0
+var _box_requests := {}
+var _box_carrier := ""
+var _cube_demonstrated := false
+var _cube_explained := false
+var _previous_cube_turn: Tween
+var _window_actor := ""
+var _window_blocked := false
 var _practice_id := 0
 var _practice_turns: Array[Dictionary] = []
 var _recent_turns: Array[Dictionary] = []
@@ -101,14 +119,20 @@ func setup(game: Node) -> void:
 
 
 func mark_course_hint() -> void:
+	if _game.session.in_demo():
+		return
 	course.note_hint()
 
 
 func has_course_hint() -> bool:
+	if _game.session.in_demo():
+		return false
 	return course.active() and course.used_hint
 
 
 func exposed_practice_word(text: String) -> bool:
+	if _game.session.in_demo():
+		return _game.session.robot_demo.exposed_word(text)
 	# In free practice V discloses the selected words for the whole scene. A
 	# collapsed card cannot undo that exposure; course hints are tracked there.
 	if course.active() or _exposed_words.is_empty():
@@ -120,6 +144,8 @@ func exposed_practice_word(text: String) -> bool:
 
 
 func course_cue() -> String:
+	if _game.session.in_demo():
+		return _game.session.robot_demo.cue()
 	if not course.active() or course.finished():
 		return ""
 	return str(course.target().get("prompt", ""))
@@ -250,7 +276,16 @@ func next_step() -> void:
 		_game.ui.notify("M — карта занятий. На карте шаги засчитываются по твоей фразе.")
 		return
 	if _lesson_index != 0:
-		_mini_step = mini(_mini_step + 1, _mini_prompts().size())
+		var limit := _mini_prompts().size() if _practice_finished() else _mini_prompts().size() - 1
+		if _box_scene():
+			limit = _mini_turns
+		if _mini_step >= limit:
+			if not _practice_finished():
+				_mini_step = _mini_turns
+				_render()
+				_game.ui.notify("Сначала выполни задание на карточке.")
+			return
+		_mini_step += 1
 		_render()
 		return
 	_open_step(mini(_step + 1, Step.FREE))
@@ -270,7 +305,7 @@ func cycle_lesson() -> void:
 
 
 func _can_change_practice() -> bool:
-	if _game.voice.recording or _game.voice.busy or _game.voice.playing_speech() or _game.session.busy() or not _game.session._replies.is_empty():
+	if _game.voice.recording or _game.voice.busy or _game.voice.playing_speech() or _game.session.busy() or not _game.session._replies.is_empty() or not _game.session._plans.is_empty():
 		_game.ui.notify("Дождись конца текущей реплики или действия.")
 		return false
 	if is_instance_valid(_game.coach) and is_instance_valid(_game.coach._request):
@@ -286,6 +321,13 @@ func _can_change_practice() -> bool:
 func _reset_practice() -> void:
 	_mini_step = 0
 	_mini_turns = 0
+	_box_requests.clear()
+	_box_carrier = ""
+	_cube_demonstrated = false
+	_cube_explained = false
+	_previous_cube_turn = null
+	_window_actor = ""
+	_window_blocked = false
 	_practice_id = Time.get_ticks_usec()
 	_practice_turns.clear()
 	_recent_turns.clear()
@@ -329,6 +371,8 @@ func pick_words() -> void:
 
 
 func practice_context() -> Dictionary:
+	if _game.session.in_demo():
+		return _game.session.robot_demo.practice_context()
 	var lesson: String = "Первый урок. Приветствие, ответ ученику, поручение с коробкой и объяснение про кубик."
 	if course.active():
 		lesson = course.description()
@@ -344,11 +388,223 @@ func practice_context() -> Dictionary:
 func _practice_finished() -> bool:
 	if course.active():
 		return course.finished()
-	return _step == Step.FREE if _lesson_index == 0 else _mini_step >= _mini_prompts().size()
+	return _step == Step.FREE if _lesson_index == 0 else _mini_turns >= _mini_prompts().size()
 
 
 func _mini_prompts() -> Array:
 	return MINI_LESSONS[_lesson_index - 1]["prompts"]
+
+
+func _box_scene() -> bool:
+	return _lesson_index != 0 and MINI_LESSONS[_lesson_index - 1].topic == "box"
+
+
+func _cube_scene() -> bool:
+	return _lesson_index != 0 and MINI_LESSONS[_lesson_index - 1].topic == "cube"
+
+
+func _window_scene() -> bool:
+	return _lesson_index != 0 and MINI_LESSONS[_lesson_index - 1].topic == "window"
+
+
+func _window_ready(opened: bool) -> bool:
+	var state := _course_scene_state({"object": "window"})
+	return state.get("open") == opened and not _game.world.opening_in_motion("window")
+
+
+func _window_turn(actor: String, text: String) -> void:
+	# Don't let an aside to the other pupil cancel a walk already in progress.
+	if _game.session._plans.has(_window_actor):
+		return
+	_mini_step = _mini_turns
+	_window_actor = ""
+	_window_blocked = false
+	if _window_ready(_mini_turns != 0):
+		if _mini_turns == 1:
+			if COURSE_LEXICON.is_question(text) and COURSE_LEXICON.matches(text,
+				"cold / colder / warm / warmer / cool / cooler / hot / chilly / fresh / air / temperature / degrees / draft / draught / breeze / wind / windy / freezing / comfortable"):
+				_window_actor = actor
+		else:
+			var verb := "open" if _mini_turns == 0 else "close"
+			var intent := "open / let in / air out / ventilate" if _mini_turns == 0 else "close / shut"
+			var pending: Dictionary = _game.session._clarifications.get(actor, {})
+			var clarified := not pending.is_empty() and COURSE_LEXICON.matches(text, "window")
+			if (COURSE_LEXICON.matches(text, intent) or clarified) and not course._negates_action(text, verb):
+				_window_actor = actor
+	_render()
+
+
+func _window_reply(actor: String, text: String, mode: String) -> void:
+	if actor != _window_actor or mode not in ["test", "cloud"] or _game.session._plans.has(actor):
+		return
+	_window_actor = ""
+	# Do not count Q, a replay, a clarification or a request to repeat.
+	if _mini_turns == 1 and _window_ready(true) and not text.ends_with("?") and not COURSE_LEXICON.matches(text, "repeat / say that again"):
+		_complete_mini_step()
+	else:
+		_refresh_window()
+
+
+func _window_action(actor: String, action: Dictionary, success: bool) -> void:
+	if actor != _window_actor or _mini_turns == 1 or action.get("object") != "window":
+		return
+	var opening := _mini_turns == 0
+	if action.get("verb") != ("open" if opening else "close"):
+		return
+	_window_actor = ""
+	_window_blocked = not success
+	if success and action.get("changed", false) and _window_ready(opening):
+		_complete_mini_step()
+	else:
+		_refresh_window()
+
+
+func _refresh_window() -> void:
+	if _mini_step != _mini_turns or _practice_finished():
+		return
+	var message: String = _mini_prompts()[_mini_turns][1]
+	if _game.world.opening_in_motion("window"):
+		message = "Дождись, пока створка остановится."
+	elif not _window_ready(_mini_turns != 0):
+		message = "Окно уже открыто. Закрой его клавишей E, затем дай поручение." if _mini_turns == 0 else "Окно закрыто. Подойди и открой его клавишей E, чтобы продолжить."
+	elif not _window_actor.is_empty():
+		if _mini_turns == 1:
+			message = "Дождись ответа ученика."
+		elif _game.session._plans.has(_window_actor):
+			message = "Ученик идёт к окну. Дождись результата."
+	elif not _game.session._clarifications.get(_game.session.active_student, {}).is_empty():
+		message = "Уточни, что речь об окне."
+	elif _window_blocked:
+		message = "Ученик не справился. Если у окна стоит другой ученик, попроси его. Tab — сменить ученика."
+	if _body.text != message:
+		_body.text = message
+		_fit_card()
+
+
+func _complete_mini_step() -> void:
+	_mini_turns += 1
+	_mini_step = _mini_turns
+	_render()
+
+
+func _cube_turn_recorded(text: String) -> void:
+	if _game.world.held_by("teacher") == "cube" or _cube_demonstrated:
+		# Accept short descriptions and inflected forms without prescribing a sentence.
+		var topic := "cube / rubik / puzzle / toy / block / square / shape / color / colour / colorful / colourful / face / side / red / green / blue / white / yellow / orange"
+		if _mini_turns == 1:
+			topic = "turn / twist / rotate / spin / spun / move / flip / top / upper / layer / row / face / side / left / right / around / round"
+		if COURSE_LEXICON.matches(text, topic):
+			_cube_explained = true
+	_update_cube_task()
+
+
+func _cube_interaction(event: Dictionary) -> void:
+	if event.get("actor") != "teacher" or event.get("object") != "cube" or not event.get("ok", false):
+		return
+	if _game.world.held_by("teacher") == "cube":
+		if _mini_turns == 0 and event.get("verb") == "show" and _game.interaction.showing:
+			_cube_demonstrated = true
+		elif _mini_turns == 1 and event.get("verb") == "turn":
+			# The interaction emits turn only after the animated layer has settled.
+			var motion: Tween = _game.interaction._cube_turn
+			if motion != null and motion != _previous_cube_turn and not motion.is_running():
+				_cube_demonstrated = true
+	_update_cube_task()
+
+
+func _update_cube_task() -> void:
+	if _cube_demonstrated and _cube_explained:
+		# A turn already underway when the second task opens belongs to the first.
+		_previous_cube_turn = _game.interaction._cube_turn if _mini_turns == 0 else null
+		_cube_demonstrated = false
+		_cube_explained = false
+		_complete_mini_step()
+	else:
+		_mini_step = _mini_turns
+		_render()
+
+
+func _refresh_mini_cube() -> void:
+	if _mini_step != _mini_turns or _practice_finished():
+		return
+	var message: String
+	var held: String = _game.world.held_by("teacher")
+	var holder: String = _game.world.items.get("cube", {}).get("holder", "")
+	if _cube_demonstrated:
+		message = "Назови предмет по-английски или опиши его." if _mini_turns == 0 else "Скажи по-английски, что ты повернул."
+	elif not held.is_empty() and held != "cube":
+		message = "Освободи руки. Положи предмет на парту (E), затем возьми кубик."
+	elif holder in ["leo", "max"]:
+		message = "Кубик у %s. Попроси его передать кубик тебе." % ("Лео" if holder == "leo" else "Макса")
+	elif held != "cube":
+		message = "Подойди к кубику, наведи на него прицел и нажми E."
+	elif _mini_turns == 0:
+		message = "Кубик у тебя. Зажми ПКМ, чтобы показать его ученикам."
+	elif _game.interaction._cube_turn != null and _game.interaction._cube_turn.is_running():
+		message = "Дождись окончания поворота."
+	else:
+		message = "Нажми T, чтобы повернуть верхнюю грань кубика."
+	if _body.text != message:
+		_body.text = message
+		_fit_card()
+
+
+func _box_turn(actor: String, text: String) -> void:
+	if _mini_turns == 0:
+		# The pupil's actual placement determines whether this was a request.
+		# It can be a short answer ("The blue one.") to an earlier question.
+		if not _box_on_teacher_desk():
+			_box_requests[actor] = true
+		return
+	if _mini_turns != 1:
+		return
+	_mini_step = 1
+	if actor != _box_carrier:
+		_game.ui.notify("Обратись к тому, кто перенёс коробку. Tab — сменить ученика.")
+	elif not COURSE_LEXICON.is_question(text) or not _about_delivery(text):
+		_game.ui.notify("Задай вопрос о коробке или о том, как прошло поручение.")
+	else:
+		_complete_mini_step()
+		return
+	_render()
+
+
+func _about_delivery(text: String) -> bool:
+	# Keep short and elliptical A2 questions, including "Where?" and "Too heavy?".
+	var words := COURSE_LEXICON.normalized_term(text).split(" ", false)
+	if "where" in words and (words.size() <= 2 or "it" in words):
+		return true
+	if "how" in words and "it" in words and words.size() <= 5:
+		return true
+	return COURSE_LEXICON.matches(text,
+		"box / blue / desk / table / here / there / put / place / carry / move / take / bring / deliver / heavy / light / hard / easy / difficult / help / okay / ok / done / finish / tired")
+
+
+func _refresh_mini_box() -> void:
+	if _mini_turns != 0:
+		return
+	var message: String = _mini_prompts()[0][1]
+	var holder: String = _game.world.items.get("blue_box", {}).get("holder", "")
+	if _box_on_teacher_desk():
+		message = "Коробка уже на столе. Возьми её (E) и поставь на свободную парту (E)."
+	elif holder == "teacher":
+		message = "Поставь синюю коробку на свободную парту клавишей E. Потом дай поручение."
+	elif not holder.is_empty():
+		if _game.students.is_busy(holder):
+			message = "Ученик несёт синюю коробку. Дождись, пока он поставит её на стол."
+		else:
+			message = "Коробка у %s. Попроси его поставить её на учительский стол." % ("Лео" if holder == "leo" else "Макса")
+	else:
+		var active: String = _game.session.active_student
+		if not _game.session._clarifications.get(active, {}).is_empty():
+			message = "Уточни, какую коробку взять и куда её поставить."
+		for actor: String in _box_requests:
+			for action: Dictionary in _game.session._plans.get(actor, {}).get("actions", []):
+				if action.get("object") == "blue_box":
+					message = "Ученик идёт за синей коробкой. Дождись результата."
+	if _body.text != message:
+		_body.text = message
+		_fit_card()
 
 
 func _reveal_card() -> void:
@@ -360,7 +616,10 @@ func _reveal_card() -> void:
 func _process(delta: float) -> void:
 	if _game == null:
 		return
-	visible = not (get_tree().paused or _game.ui.is_menu() or _game.ui.is_editing() or _game._import_dialog)
+	if _game.session.in_demo():
+		visible = false
+		return
+	visible = not (get_tree().paused or _game.slides.enlarged or _game.ui.is_menu() or _game.ui.is_editing() or _game._import_dialog)
 	if course.active():
 		if not course.finished() and not course.target().get("scene_action", {}).is_empty():
 			_box_poll -= delta
@@ -369,21 +628,33 @@ func _process(delta: float) -> void:
 				_render_course()
 		return
 	if _lesson_index != 0:
+		if (_box_scene() and _mini_turns == 0) or ((_cube_scene() or _window_scene()) and not _practice_finished()):
+			_box_poll -= delta
+			if _box_poll <= 0.0:
+				_box_poll = 0.2
+				if _window_scene():
+					_refresh_window()
+				elif _cube_scene():
+					_refresh_mini_cube()
+				else:
+					_refresh_mini_box()
 		return
 	match _step:
 		Step.PRESENT:
-			if not _completed[Step.PRESENT] and _game.slides.active and int(_game.slides.context()["total"]) > 0:
+			if not _completed[Step.PRESENT] and _game.slides.picture() != null:
 				_complete_step()
 		Step.BOX:
 			_box_poll -= delta
 			if _box_poll <= 0.0:
 				_box_poll = 0.2
 				_refresh_instruction()
-		Step.CUBE, Step.EXPLAIN:
+		Step.ASK, Step.CUBE, Step.EXPLAIN:
 			_refresh_instruction()
 
 
 func _turn_recorded(row: Dictionary) -> void:
+	if _game.session.in_demo():
+		return
 	var text := str(row.get("text", "")).strip_edges()
 	if text.is_empty():
 		return
@@ -409,11 +680,35 @@ func _turn_recorded(row: Dictionary) -> void:
 			course.note_scene_clarification(actor, text)
 		return
 	if _lesson_index != 0:
-		if accepted_teacher and not finished:
-			_mini_turns += 1
-			next_step()
+		if _window_scene() and not finished:
+			if accepted_teacher:
+				_window_turn(actor, text)
+			elif role == "student":
+				_window_reply(actor, text, str(row.get("mode", "")))
+		elif _box_scene() and not finished:
+			if accepted_teacher:
+				_box_turn(actor, text)
+			elif role == "student" and not _game.session._plans.has(actor):
+				# A clarification is a reply, not a delivery. A new turn can
+				# resolve it without repeating the original command.
+				_box_requests.erase(actor)
+				_refresh_mini_box()
+		elif accepted_teacher and not finished:
+			if _cube_scene():
+				_cube_turn_recorded(text)
+			else:
+				_complete_mini_step()
 		return
 	if _step == Step.ASK and role == "student" and row.get("mode") == "question":
+		# Both ordinary Q and slide Q use the same history mode. The slide
+		# analysis updates the current page (or its marked detail) before
+		# recording the reply. A queued general question must not earn credit.
+		if _completed[Step.ASK] or _game.slides.picture() == null:
+			return
+		var question: String = _game.slides.context().question
+		var first := text.replace("\r", " ").replace("\n", " ").get_slice("?", 0).strip_edges()
+		if first.trim_suffix(".") != question.trim_suffix("?").strip_edges().trim_suffix("."):
+			return
 		_question_actor = actor
 		_complete_step()
 	elif accepted_teacher:
@@ -443,37 +738,49 @@ func _count_words(text: String) -> void:
 
 
 func _pupil_action_finished(actor: String, action: Dictionary, success: bool) -> void:
+	if _game.session.in_demo():
+		return
 	if course.active():
 		if course.target().get("delivery", false):
 			_course_change(course.delivery(actor, action, success, _box_on_teacher_desk()))
 		elif not course.target().get("scene_action", {}).is_empty():
 			var required: Dictionary = course.target().scene_action
-			var run_id := _practice_id
-			var task_index: int = course.index
-			var task_step: int = course.step
-			if success and course._spoken and actor == course._recorded_actor and action.get("verb") == required.verb and action.get("object") == required.object:
-				# World state changes when the tween starts. Wait until the visible
-				# opening/closing finishes before moving to the next exercise.
-				var motion: Tween = _game.world.get("_window_motion" if required.object == "window" else "_door_motion")
-				if motion != null and motion.is_valid() and motion.is_running():
-					await motion.finished
-				else:
-					# set_open returns success even if somebody already reached the
-					# desired state. That no-op is not a pupil's physical action.
-					success = false
-			if _practice_id == run_id and course.active() and not course.finished() and course.index == task_index and course.step == task_step:
-				_course_change(course.scene_action_result(actor, action, success, _course_scene_state(required)))
+			# The session emits this signal after the physical movement has settled.
+			# Opening an already open window counts as a no-op, not a second action.
+			var performed := success and bool(action.get("changed", false))
+			_course_change(course.scene_action_result(actor, action, performed, _course_scene_state(required)))
 		return
-	if _lesson_index != 0 or _step != Step.BOX or not success or not _game.students.actors.has(actor):
+	if _window_scene() and not _practice_finished():
+		_window_action(actor, action, success)
+		return
+	if not success or not _game.students.actors.has(actor):
+		_box_requests.erase(actor)
 		return
 	if action.get("verb") == "place" and action.get("object") == "blue_box" and action.get("target") == "teacher_desk" and _box_on_teacher_desk():
-		_complete_step()
+		if _box_scene() and _mini_turns == 0 and _box_requests.has(actor):
+			_box_carrier = actor
+			_box_requests.clear()
+			_complete_mini_step()
+		elif _lesson_index == 0 and _step == Step.BOX:
+			_complete_step()
 
 
 func _interaction_event(event: Dictionary) -> void:
+	if _game.session.in_demo():
+		return
 	if course.active():
 		if event.get("object") in ["cube", "blue_box"] and not course.finished():
 			_course_change(course.interaction(event))
+		return
+	if _window_scene() and event.get("object") == "window" and event.get("verb") == "toggle" and event.get("ok", false):
+		_window_actor = ""
+		_refresh_window()
+		return
+	if _box_scene() and event.get("object") == "blue_box" and event.get("ok", false) and event.get("verb") in ["take", "place", "give"]:
+		_box_requests.clear()
+		_refresh_mini_box()
+	if _cube_scene() and not _practice_finished():
+		_cube_interaction(event)
 		return
 	if _lesson_index == 0 and _step == Step.CUBE and event.get("actor") == "teacher" and event.get("verb") == "show" and event.get("object") == "cube" and event.get("ok", false):
 		if _game.world.held_by("teacher") == "cube":
@@ -609,7 +916,7 @@ func _label(text: String, font_size: int, tint: Color, bold := false) -> Label:
 
 func _resize() -> void:
 	var viewport_width := get_viewport_rect().size.x
-	var top_left := Vector2(14, 168)
+	var top_left := Vector2(16, 82)
 	_card.position = top_left
 	_badge.position = top_left
 	_card.custom_minimum_size.x = clampf(viewport_width * 0.27, 216.0, 264.0)
@@ -644,14 +951,30 @@ func _render() -> void:
 
 func _render_mini_lesson() -> void:
 	var prompts := _mini_prompts()
-	var finished := _practice_finished()
+	var finished := _mini_step >= prompts.size()
 	_heading.text = MINI_LESSONS[_lesson_index - 1]["title"]
-	_progress.text = "Реплики %d / %d" % [_mini_turns, prompts.size()]
-	if _mini_turns > prompts.size():
-		_progress.text = "Реплики %d" % _mini_turns
+	var unit := "Шаги" if _box_scene() or _cube_scene() or _window_scene() else "Реплики"
+	_progress.text = "%s %d / %d" % [unit, _mini_turns, prompts.size()]
 	_title.text = "Сценка окончена" if finished else prompts[_mini_step][0]
 	_body.text = "Попробуй спросить ученика о другом предмете." if finished else prompts[_mini_step][1]
 	_controls.text = "B — разобрать реплики." if finished else SPEAK
+	if _mini_step < _mini_turns:
+		_controls.text = "✓ Выполнено.  ] — дальше."
+	elif _mini_step > _mini_turns:
+		_controls.text = "Просмотр.  [ — к текущему шагу."
+	elif _box_scene():
+		if _mini_turns == 1:
+			var pupil := "Лео" if _box_carrier == "leo" else "Макса"
+			_body.text = "Спроси %s, куда он поставил коробку или трудно ли было её нести." % pupil
+		else:
+			_refresh_mini_box()
+	elif _cube_scene():
+		_refresh_mini_cube()
+	elif _window_scene():
+		if finished:
+			_body.text = "Класс проветрен. Окно снова закрыто."
+		else:
+			_refresh_window()
 	_controls.show()
 	for index in _segments.size():
 		_segments[index].visible = index < prompts.size()
@@ -674,12 +997,14 @@ func _render_words() -> void:
 
 func _render_footer() -> void:
 	var navigation := "G  Свернуть    [  Назад    ]  Дальше"
-	if _practice_finished():
+	if _lesson_index != 0 and not _practice_finished() and ((_box_scene() and _mini_step == _mini_turns) or _mini_step == _mini_prompts().size() - 1):
+		navigation = "G  Свернуть" if _mini_step == 0 else "G  Свернуть    [  Назад"
+	if _practice_finished() and (_lesson_index == 0 or _mini_step >= _mini_prompts().size()):
 		navigation = "G  Свернуть    [  К шагам"
 	var words_key := "V  Слова" if _words.is_empty() else "V  Сменить слова"
 	if _lesson_index != 0 and _practice_finished():
 		words_key = "V  Ещё раз со словами"
-	_footer.text = navigation + "\nM  Карта    L  Сценки    " + words_key
+	_footer.text = navigation + "\nM  Карта    L  Сценки    " + words_key + "\nZ  Полигон робота"
 
 
 func _refresh_instruction() -> void:
@@ -694,6 +1019,10 @@ func _refresh_instruction() -> void:
 		text = STEPS[_step][1]
 		keys = STEPS[_step][2]
 	match _step:
+		Step.ASK:
+			if _game.slides.picture() == null:
+				text = "Показ выключен. Включи слайды снова, чтобы ученик задал вопрос по картинке."
+				keys = "P — включить презентацию."
 		Step.ANSWER:
 			match _question_actor:
 				"leo": text = "Ответь Лео одной фразой по-английски."

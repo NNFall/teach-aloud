@@ -2,12 +2,14 @@ extends RefCounted
 
 const RATE := 24000
 const PACKET_BYTES := 3840
+const MAX_COMMIT_BYTES := 128 * 1024
 const HANDSHAKE_MS := 5000
 const PING_MS := 20000
 const PONG_MS := 10000
 
 var _peer: WebSocketPeer
 var _ready := false
+var _slide_image := false
 var _ready_deadline := 0
 var _ping_at := 0
 var _pong_deadline := 0
@@ -25,9 +27,11 @@ func open(base_url: String, headers: PackedStringArray) -> bool:
 	else:
 		return false
 	_peer = WebSocketPeer.new()
-	_peer.handshake_headers = headers
+	var requested := headers.duplicate()
+	requested.append("X-Teach-Aloud-Slide: 1")
+	_peer.handshake_headers = requested
 	_peer.inbound_buffer_size = 1048576
-	_peer.outbound_buffer_size = 65536
+	_peer.outbound_buffer_size = MAX_COMMIT_BYTES + 32 * 1024
 	if _peer.connect_to_url(endpoint, tls) != OK:
 		close()
 		return false
@@ -56,6 +60,8 @@ func poll(keepalive: bool) -> Array[Dictionary]:
 					close()
 					break
 				_ready = true
+				var slides: Variant = event.get("slide_image", false)
+				_slide_image = slides is bool and slides
 				_ping_at = now + PING_MS
 				_peer.handshake_headers = PackedStringArray()
 			"pong":
@@ -83,6 +89,13 @@ func is_ready() -> bool:
 	return _ready and _peer != null and _peer.get_ready_state() == WebSocketPeer.STATE_OPEN
 
 
+func can_send_slide(commit: Dictionary) -> bool:
+	if not _slide_image or str(commit.slide_image).length() > MAX_COMMIT_BYTES:
+		return false
+	# The limit covers the complete UTF-8 message, not just the base64 data.
+	return JSON.stringify(commit).to_utf8_buffer().size() <= MAX_COMMIT_BYTES
+
+
 func is_opening_or_open() -> bool:
 	return _peer != null and _peer.get_ready_state() in [WebSocketPeer.STATE_CONNECTING, WebSocketPeer.STATE_OPEN]
 
@@ -100,4 +113,5 @@ func close() -> void:
 		_peer.close()
 		_peer = null
 	_ready = false
+	_slide_image = false
 	_pong_deadline = 0

@@ -218,6 +218,41 @@ func run() -> void:
 		"pupil finishes carrying the box after the acknowledgment")
 	check(voice.endpoints.size() == ack_start + 1 and scene.world.held_by("max") == "", "no duplicate after delivery")
 
+	# Repeating a clarification mustn't turn "Which one?" into the command
+	# to clarify, resend a physical action or consume the learner's hint.
+	lesson.active_student = "leo"
+	lesson.submit_text("Leo, bring me a box.")
+	voice.complete({"actor": "leo", "actions": [], "speech": "Which one?"})
+	voice.complete({"audio": audio})
+	check(await wait_until(func() -> bool: return not voice.playing_speech()), "the clarification plays in full")
+	var clarification_audio: AudioStream = voice._speech_player.stream
+	var pending: Dictionary = lesson.get_context().pending.duplicate()
+	var context_rows: Array = lesson.get_context().history.duplicate()
+	var counted: int = lesson.lesson_attempts().size()
+	check(pending.get("request") == "Leo, bring me a box.", "the original command is pending")
+	lesson.mark_hint_used()
+	for source in ["voice", "text", "voice"]:
+		var calls: int = voice.endpoints.size()
+		if source == "voice":
+			lesson._queued_turn = {"kind": "audio", "actor": "leo"}
+			voice._post("turn", "/turn", {}, 1.0)
+		else:
+			lesson.submit_text("One more time.")
+		voice.complete({"transcript": "One more time.", "actor": "leo", "speech": "Which one?", "actions": [], "repeat_previous": true})
+		check(voice.endpoints.size() == calls + 1 and voice._speech_player.stream == clarification_audio and voice.playing_speech(), "exact repeat reuses the matched recording")
+		check(await wait_until(func() -> bool: return not voice.playing_speech()), "clarification replay finishes")
+		check(lesson.get_context().pending == pending and lesson.get_context().history == context_rows, "repetition preserves which box to clarify")
+		check(lesson._has_hint and lesson.lesson_attempts().size() == counted and lesson.history.back().mode == "repeat", "no score for replay, hint preserved")
+	lesson._queued_turn = {"kind": "audio", "actor": "leo"}
+	lesson._receive_turn({"transcript": "Repeat.", "speech": "Which one?", "actor": "max", "actions": [], "repeat_previous": true})
+	check(not voice.playing_speech() and not voice.busy and lesson.get_context().pending == pending, "a different actor cannot borrow the previous line")
+	lesson._queued_turn = {"kind": "audio", "actor": "leo"}
+	lesson._receive_turn({"transcript": "Repeat.", "speech": "Which one?", "actor": "leo", "actions": [{"verb": "take", "object": "red_box", "target": ""}], "repeat_previous": true})
+	check(not scene.students.is_busy("leo") and not voice.busy and lesson.get_context().pending == pending, "a replay never reissues instructions")
+	lesson.submit_text("The red one.")
+	voice.failed.emit("turn", "Fixture unavailable.")
+	voice._reset_operation()
+	check(lesson.lesson_attempts().size() == counted and lesson._has_hint, "a failed text request neither advances practice nor consumes the hint")
 	scene._options["voice"] = false
 	var endpoint_count := voice.endpoints.size()
 	lesson._deliver("leo", "What's next?", "cloud")

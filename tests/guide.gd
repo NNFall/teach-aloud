@@ -81,7 +81,7 @@ func _run() -> void:
 	_check(guide.visible and guide._card.visible and not guide._badge.visible, "guide starts expanded")
 	_check(_passive_ui(guide), "guide does not consume mouse or keyboard focus")
 	_check(guide._card.size.y < 300.0, "guide background fits its content")
-	_check(guide._card.position == Vector2(14, 168) and guide._card.size.x <= 264.0, "guide uses a compact footprint below the pupil panel")
+	_check(guide._card.position.x == 16 and guide._card.position.y >= game.ui._student_panel.get_global_rect().end.y + 8 and guide._card.size.x <= 264.0, "guide uses a compact footprint below the pupil panel")
 	_check(game.session.history.is_empty() and not game.voice.connected, "test isolated from service and saved history")
 	game.session.history.append({"role": "teacher", "actor": "leo", "mode": "independent", "text": "Good morning.", "input": "text"})
 	await _advance(2)
@@ -179,6 +179,7 @@ func _run() -> void:
 		await _type(str(free.words.front()))
 		_check(guide._words_used.has(free.words.front()) and guide.practice_context().turns == free.turns, "free practice can count target words without changing the prior exercise recap")
 	await _practice_scenes()
+	await _reopen_slide()
 	print("TOTAL ", checks, " FAIL ", failures)
 	game._shutdown_voice()
 	quit(1 if failures else 0)
@@ -196,6 +197,10 @@ func _practice_scenes() -> void:
 	_check(hello.mini and hello.id != original.id and hello.turns.is_empty() and hello.recent_turns.is_empty(), "L starts a new mini-lesson with no older turns")
 	_check(hello.words.is_empty() and not guide._word_report.visible, "words stay hidden until requested")
 	_check(hello.prompt == guide._body.text, "lesson context includes the current instruction")
+	await _press(KEY_BRACKETRIGHT)
+	await _press(KEY_BRACKETRIGHT)
+	_check(guide._mini_turns == 0 and not guide.practice_context().completed,
+		"previewing both greeting prompts does not complete the warm-up")
 	game.session._queued_turn = {"actor": "leo", "kind": "audio"}
 	game.session._receive_turn({"actor": "leo", "uncertain": true, "transcript": "Hello."})
 	_check(guide._mini_turns == 0 and guide.practice_context().turns.is_empty(), "recognition failure does not count in a mini-lesson")
@@ -242,9 +247,48 @@ func _practice_scenes() -> void:
 	await _press(KEY_L)
 	_check(guide._heading.text == "Синяя коробка" and guide.practice_context().turns.is_empty(), "L opens the box scene and clears the recap")
 	_check(guide.practice_context().words.is_empty(), "the next scene starts without shown words")
+	_check(guide._box_on_teacher_desk() and "парту" in guide._body.text and "E" in guide._body.text,
+		"the previous delivery stays in place and the card explains how to prepare another run")
+	await _press(KEY_BRACKETRIGHT)
+	await _press(KEY_BRACKETRIGHT)
+	_check(not guide.practice_context().completed and guide._mini_turns == 0,
+		"navigation cannot award the box delivery or follow-up")
 	await _press(KEY_L)
 	_check(guide._heading.text == "Кубик", "L opens the cube scene")
 	await _press(KEY_BRACKETRIGHT)
 	_check(guide._mini_step == 1 and guide._mini_turns == 0, "skipping a mini step does not count as a phrase")
+	await _press(KEY_BRACKETRIGHT)
+	_check(not guide.practice_context().completed and guide._mini_turns == 0, "previewing cube instructions cannot earn either step")
+	await _press(KEY_L)
+	_check(guide._heading.text == "Проветри класс", "L opens the window scene")
 	await _press(KEY_L)
 	_check(not guide.practice_context().mini and guide._step == guide.Step.GREET, "L returns to a fresh first lesson")
+
+
+func _reopen_slide() -> void:
+	if game.slides.active:
+		await _press(KEY_P)
+	await _type("Hello!")
+	await _press(KEY_X)
+	_check(game.slides.enlarged and guide._step == guide.Step.ASK, "X opens the picture for the first lesson")
+	await _press(KEY_P)
+	_check(not game.slides.active and guide.visible and "P" in guide._controls.text and "снова" in guide._body.text,
+		"closing the picture tells the teacher how to restore the presentation")
+	await _press(KEY_Q)
+	var general: String = game.session.history.back().text
+	_check(general != game.slides.context().question and guide._step == guide.Step.ASK
+		and not guide._completed[guide.Step.ASK] and guide._question_actor.is_empty(),
+		"a general pupil question while the slides are off earns no slide credit")
+	await _press(KEY_P)
+	_check(game.slides.active and guide._step == guide.Step.ASK and "Q" in guide._controls.text,
+		"reopening restores the slide instruction without advancing it")
+	game.session._remember("student", general, "leo", "question")
+	_check(guide._step == guide.Step.ASK, "a late general reply cannot count after reopening the slide")
+	await _press(KEY_TAB)
+	await _press(KEY_X)
+	game.slides.point_at(Vector2(0.13, 0.62))
+	game.slides.set_analysis(game.slides.context().index, "A tire.", "Where does this wheel go?")
+	await _press(KEY_Q)
+	_check(game.slides.enlarged and game.session.history.back().text == "Where does this wheel go?"
+		and guide._step == guide.Step.ANSWER and guide._question_actor == game.session.active_student,
+		"Q about a marked detail on the enlarged picture advances to answering that pupil")

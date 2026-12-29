@@ -213,7 +213,9 @@ class TestService(unittest.TestCase):
 
     def test_only_cloud_game_routes_are_exposed(self):
         for path in ("/shutdown", "/mode", "/transcribe"):
-            self.assertEqual(request(self.port, path, {})[0], 404)
+            # Unknown routes reject POST before reading a body. Avoid racing
+            # the close with a second TCP write for "{}" on Windows loopback.
+            self.assertEqual(request(self.port, path, method="POST")[0], 404)
         self.assertEqual(request(self.port, "/health")[0], 200)
         self.assertEqual(self.api.calls, [])
 

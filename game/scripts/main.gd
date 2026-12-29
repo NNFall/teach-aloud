@@ -13,7 +13,7 @@ const COACH := preload("res://scripts/coach.gd")
 const LINE_FEEDBACK := preload("res://scripts/line_feedback.gd")
 const SETTINGS_FILE := "user://settings.cfg"
 const DEFAULT_OPTIONS := {"ai": true, "voice": true, "subtitles": false, "line_feedback": true, "speed": 1.0,
-	"sensitivity": 0.002, "input_device": "", "output_device": ""}
+	"effects": true, "questions": true, "sensitivity": 0.002, "input_device": "", "output_device": ""}
 
 var world
 var player
@@ -27,6 +27,11 @@ var guide
 var coach
 var line_feedback
 var course_map
+var classroom_audio
+var window_station
+var robot_demo
+var slide_view
+var floor_requests := preload("res://scripts/floor_requests.gd").new()
 
 var _options: Dictionary = {}
 var _ready_for_play := false
@@ -34,10 +39,12 @@ var _import_dialog := false
 var _in_focus := true
 var _seat := Vector3.ZERO
 var _last_prompt := ""
+var _last_slide_key := Vector2i(-1, -1)
 var _last_status: Array = []
 var _last_listening: Array = []
 var _test_mode := false
 var _cursor_released := false
+var _quick_help := false
 
 
 func _ready() -> void:
@@ -94,6 +101,16 @@ func _ready() -> void:
 	add_child(session)
 	session.setup({"world": world, "player": player, "students": students, "slides": slides,
 		"ui": ui, "voice": voice, "interaction": interaction}, _options, _test_mode)
+	classroom_audio = preload("res://scripts/classroom_audio.gd").new()
+	classroom_audio.name = "ClassroomAudio"
+	add_child(classroom_audio)
+	classroom_audio.setup(self)
+	window_station = preload("res://scripts/window_station.gd").new()
+	window_station.name = "WindowStation"
+	add_child(window_station)
+	window_station.setup(self)
+	session.window_station = window_station
+	classroom_audio.set_enabled(bool(_options.effects))
 	ui.practice_dictionary_loaded.connect(session.load_practice_dictionary)
 	_ready_for_play = true
 	guide = LESSON_GUIDE.new()
@@ -114,7 +131,24 @@ func _ready() -> void:
 	course_map.dismissed.connect(_close_course_map)
 	course_map.selected.connect(_select_course)
 	course_map.review_requested.connect(_select_course.bind(-1))
-	if "--lessons" in OS.get_cmdline_user_args():
+	robot_demo = preload("res://scripts/robot_demo.gd").new()
+	robot_demo.name = "RobotDemo"
+	add_child(robot_demo)
+	robot_demo.setup(self)
+	robot_demo.broadcast_requested.connect(_broadcast)
+	session.robot_demo = robot_demo
+	floor_requests.setup(self)
+	slide_view = preload("res://scripts/slide_view.gd").new()
+	slide_view.name = "SlideView"
+	ui.add_child(slide_view)
+	ui.move_child(slide_view, 0)
+	slide_view.setup(self)
+	slide_view.step_requested.connect(_slide_step)
+	slide_view.close_requested.connect(_toggle_slide_view)
+	slide_view.target_picked.connect(_mark_slide)
+	if "--robot" in OS.get_cmdline_user_args():
+		_toggle_demo.call_deferred()
+	elif "--lessons" in OS.get_cmdline_user_args():
 		open_course_map.call_deferred()
 	if not _test_mode:
 		_restore_audio_devices()
@@ -128,11 +162,23 @@ func _ready() -> void:
 func _process(delta: float) -> void:
 	if not _ready_for_play:
 		return
+	# Esc and the Back button share the HUD's return-to-pause path.
+	if _quick_help and ui._current_page == "pause":
+		_set_menu(false)
 	interaction.tick(delta, _playing())
 	session.tick()
+	floor_requests.tick(delta)
+	ui.set_teaching_mode(player.seated, robot_demo.projecting, slides.active)
+	ui.set_record_remaining(voice.record_remaining())
 	var prompt: String = interaction.prompt()
-	if player.seated and str(world.held_by("teacher")).is_empty():
-		prompt = "F Встать  ·  P Презентация  ·  " + ("Q Вопрос ученика по слайду" if slides.active else "Q Попросить ученика задать вопрос")
+	if slides.active and not robot_demo.projecting and interaction.selected() in ["board", "laptop"] and world.held_by("teacher") == "":
+		prompt = "ЛКМ Указка  ·  Q Вопрос по слайду"
+	elif robot_demo.projecting and interaction.selected() == "laptop":
+		prompt = "F Встать  ·  Q Вопрос о роботе" if player.seated else "Q Вопрос о роботе"
+	elif interaction.selected() == "robot_lab" and world.held_by("teacher") == "":
+		prompt = "E Полигон робота  ·  ЛКМ указать" if interaction._in_reach() else "Z Открыть полигон робота"
+	elif player.seated and str(world.held_by("teacher")).is_empty():
+		prompt = "F Встать  ·  Q Вопрос о роботе" if robot_demo.projecting else ("Q Вопрос ученика по слайду" if slides.active else "Q Попросить ученика задать вопрос")
 	if prompt != _last_prompt:
 		_last_prompt = prompt
 		ui.set_prompt(prompt)
@@ -172,6 +218,11 @@ func _input(event: InputEvent) -> void:
 			if event.echo or course_map.handle_key(_key(event)):
 				get_viewport().set_input_as_handled()
 		return
+	if event is InputEventKey and event.pressed and _key(event) == KEY_F1:
+		if not event.echo and _in_focus and not _import_dialog and not ui.is_editing() and not voice.recording:
+			_toggle_help()
+		get_viewport().set_input_as_handled()
+		return
 	if event is InputEventKey and not event.pressed and _key(event) == KEY_SPACE and voice.recording_trigger == "space":
 		session.finish_recording()
 		get_viewport().set_input_as_handled()
@@ -189,12 +240,20 @@ func _unhandled_input(event: InputEvent) -> void:
 		if _key(event) == KEY_ESCAPE and not _import_dialog:
 			if ui.is_editing():
 				ui.close_text()
+			elif is_instance_valid(slide_view) and slide_view.visible:
+				_toggle_slide_view()
+			elif _in_demo():
+				_toggle_demo()
 			else:
 				_set_menu(not ui.is_menu())
 			get_viewport().set_input_as_handled()
 			return
 		if _ready_for_play and _in_focus and not _import_dialog and not ui.is_menu() and not ui.is_editing() and _shortcut(_key(event)):
 			get_viewport().set_input_as_handled()
+	if _in_demo() and _in_focus and not ui.is_menu() and not ui.is_editing() and event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		robot_demo.click(event.position)
+		get_viewport().set_input_as_handled()
+		return
 	if not _ready_for_play or not _playing():
 		return
 	if event is InputEventMouseMotion and Input.is_physical_key_pressed(KEY_R):
@@ -203,7 +262,11 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event is InputEventMouseButton and event.pressed:
 		match event.button_index:
 			MOUSE_BUTTON_LEFT:
-				interaction.point()
+				if slides.active and not robot_demo.projecting and interaction.selected() in ["board", "laptop"] and world.held_by("teacher") == "":
+					if _can_mark() and not slides.point_from_camera(player.camera):
+						ui.notify("Наведи прицел на саму картинку или увеличь её клавишей X.")
+				else:
+					interaction.point()
 				get_viewport().set_input_as_handled()
 			MOUSE_BUTTON_RIGHT:
 				interaction.set_showing(true)
@@ -216,6 +279,8 @@ func _notification(what: int) -> void:
 			_in_focus = false
 			if _ready_for_play:
 				session.cancel_recording()
+				if session.in_demo():
+					robot_demo.pause_motion()
 				interaction.set_showing(false)
 				_sync_mouse()
 		NOTIFICATION_APPLICATION_FOCUS_IN:
@@ -226,12 +291,116 @@ func _notification(what: int) -> void:
 			_quit()
 
 
+func _in_demo() -> bool:
+	return is_instance_valid(robot_demo) and robot_demo.active
+
+
+func _can_mark() -> bool:
+	if voice.recording or session.thinking():
+		ui.notify("Сохраняю текущую отметку до ответа.")
+		return false
+	return true
+
+
+func _mark_slide(uv: Vector2) -> void:
+	if _can_mark() and not ui.is_editing():
+		slides.point_at(uv)
+
+
+func _toggle_slide_view() -> void:
+	if ui.is_editing():
+		return
+	if voice.recording:
+		ui.notify("Сначала закончи реплику.")
+		return
+	if slide_view.visible:
+		slide_view.display(false)
+	elif not _in_demo() and not robot_demo.projecting:
+		if not slides.active:
+			slides.set_active(true)
+		if slides.picture() == null:
+			ui.notify("Не удалось открыть слайд.")
+			return
+		interaction.set_showing(false)
+		_cursor_released = false
+		slide_view.display(true)
+	_sync_mouse()
+
+
+func _toggle_demo() -> void:
+	if world.held_by("teacher") != "":
+		ui.notify("Сначала положи предмет на стол.")
+		return
+	if not guide._can_change_practice():
+		return
+	_cursor_released = false
+	interaction.set_showing(false)
+	robot_demo.focus(not _in_demo())
+	_sync_mouse()
+
+
+func _broadcast() -> void:
+	if _in_demo():
+		if not guide._can_change_practice():
+			return
+		robot_demo.show_on_board()
+		_sync_mouse()
+	elif robot_demo.projecting:
+		_leave_broadcast()
+	else:
+		slides.set_active(not slides.active)
+
+
+func _leave_broadcast() -> bool:
+	if not robot_demo.projecting:
+		return true
+	if not guide._can_change_practice():
+		return false
+	robot_demo.end_broadcast()
+	return true
+
+
 func _shortcut(code: int) -> bool:
+	if code == KEY_X and not session.in_demo():
+		_toggle_slide_view()
+		return true
+	if code == KEY_BACKSPACE and slides.active and not session.in_demo():
+		_mark_slide(Vector2.INF)
+		return true
+	if slide_view.visible:
+		if code == KEY_P:
+			_toggle_slide_view()
+			if not slide_view.visible:
+				slides.set_active(false)
+			return true
+		if code not in [KEY_Q, KEY_TAB, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE, KEY_J, KEY_K,
+				KEY_RIGHT, KEY_LEFT, KEY_PAGEUP, KEY_PAGEDOWN, KEY_H, KEY_B]:
+			return false
+	if code == KEY_Z:
+		_toggle_demo()
+		return true
+	if code == KEY_P and session.in_demo():
+		_broadcast()
+		return true
+	if robot_demo.projecting and not _in_demo():
+		if code in [KEY_LEFT, KEY_UP, KEY_RIGHT, KEY_DOWN, KEY_V]:
+			return robot_demo.key(code)
+		if code in [KEY_BRACKETLEFT, KEY_BRACKETRIGHT, KEY_G, KEY_N, KEY_L, KEY_I, KEY_PAGEUP, KEY_PAGEDOWN]:
+			if not _leave_broadcast():
+				return true
+	if _in_demo():
+		if robot_demo.key(code):
+			return true
+		if code not in [KEY_Q, KEY_TAB, KEY_ENTER, KEY_KP_ENTER, KEY_SPACE, KEY_H, KEY_B, KEY_J, KEY_K]:
+			return false
 	match code:
 		KEY_E:
+			if interaction.selected() == "robot_lab" and interaction._in_reach() and world.held_by("teacher") == "":
+				_toggle_demo()
+				return true
 			var action: String = interaction.interact()
 			match action:
-				"present": slides.set_active(not slides.active)
+				"present": _broadcast()
 				"seat": _seat_toggle()
 				"leo", "max": session.active_student = action
 		KEY_F:
@@ -239,7 +408,7 @@ func _shortcut(code: int) -> bool:
 		KEY_T:
 			interaction.turn_cube()
 		KEY_P:
-			slides.set_active(not slides.active)
+			_broadcast()
 		KEY_RIGHT, KEY_PAGEDOWN:
 			_slide_step(1)
 		KEY_LEFT, KEY_PAGEUP:
@@ -291,6 +460,7 @@ func open_course_map() -> void:
 		return
 	if not guide._can_change_practice():
 		return
+	robot_demo.end_broadcast()
 	if ui.is_menu():
 		_set_menu(false)
 	interaction.set_showing(false)
@@ -324,17 +494,22 @@ func _command(action: String) -> void:
 			return
 	if not _ready_for_play:
 		return
+	if action in ["import", "reset_slides", "slide_prev", "slide_next"] and not _leave_broadcast():
+		return
 	match action:
 		"text":
 			_set_menu(false)
 			_begin_text()
+		"robot_demo":
+			_set_menu(false)
+			_toggle_demo()
 		"import":
 			slides.open_import()
 		"reset_slides":
 			slides.reset_demo()
 			ui.notify("Восстановлены учебные слайды.")
 		"present":
-			slides.set_active(not slides.active)
+			_broadcast()
 		"slide_prev":
 			_slide_step(-1)
 		"slide_next":
@@ -357,6 +532,12 @@ func _command(action: String) -> void:
 		"mic_stop":
 			if voice.recording_trigger == "pointer":
 				session.finish_recording()
+		"voice_settings":
+			if not _in_demo() and not ui.is_editing():
+				if slide_view.visible:
+					_toggle_slide_view()
+				_set_menu(true)
+				ui.open_voice_settings()
 		"audio_devices":
 			_refresh_audio_devices()
 
@@ -376,6 +557,8 @@ func _option(key: String, value: Variant) -> void:
 		_: _options[key] = bool(value)
 	if player != null:
 		player.sensitivity = float(_options["sensitivity"])
+	if key == "effects" and classroom_audio != null:
+		classroom_audio.set_enabled(bool(_options.effects))
 	if key == "ai" and voice != null and not _test_mode:
 		voice.set_service_enabled(bool(_options[key]))
 	if session != null and not bool(_options[key]):
@@ -398,10 +581,38 @@ func _begin_text() -> void:
 	_sync_mouse()
 
 
+func _toggle_help() -> void:
+	if ui.is_menu():
+		if ui._current_page == "controls":
+			if _quick_help:
+				_set_menu(false)
+			else:
+				ui._show_page("pause")
+			return
+		if ui._current_page != "pause":
+			return
+	else:
+		_quick_help = true
+		_set_menu(true)
+	# Keep the slide, its pointer and the demonstration clock intact.
+	var section := "classroom"
+	if session.in_demo():
+		section = "robot"
+	elif slides.active:
+		section = "slides"
+	elif guide.course.active() or guide._lesson_index != 0:
+		section = "lesson"
+	ui.show_controls(section)
+
+
 func _set_menu(value: bool) -> void:
+	if not value:
+		_quick_help = false
 	_cursor_released = false
 	if value and _ready_for_play:
 		session.cancel_recording()
+		# The demo clock stops while the menu is open. Do not press the
+		# physical pause button or change the light in the experiment.
 		interaction.set_showing(false)
 	ui.set_menu(value)
 	_sync_mouse()
@@ -420,11 +631,25 @@ func _seat_blocked(message: String) -> void:
 
 
 func _ask() -> void:
+	floor_requests.dismiss(true)
 	session.give_floor()
 
 
 func _slide_changed(index: int, total: int, title: String) -> void:
-	ui.set_slide(slides.active, index, total, title)
+	var key := Vector2i(slides.deck_revision, index)
+	if key != _last_slide_key:
+		_last_slide_key = key
+		# Do not leave an old caption below a different illustration. The
+		# previous line can always be revealed again using K.
+		if _ready_for_play and not voice.playing_speech():
+			ui.hide_speech()
+	if is_instance_valid(slide_view) and slide_view.visible:
+		if slides.active:
+			slide_view.refresh()
+		else:
+			slide_view.display(false)
+			_sync_mouse()
+	ui.set_slide(slides.active and not (is_instance_valid(robot_demo) and robot_demo.projecting), index, total, title)
 
 
 func _slides_feedback(message: String) -> void:
@@ -432,6 +657,8 @@ func _slides_feedback(message: String) -> void:
 
 
 func _slide_step(delta: int) -> void:
+	if slides.enlarged and (ui.is_editing() or not _can_mark()):
+		return
 	if slides.active:
 		slides.step(delta)
 	else:
@@ -484,7 +711,7 @@ func _key(event: InputEventKey) -> int:
 
 
 func _playing() -> bool:
-	return _in_focus and not _cursor_released and not _import_dialog and not ui.is_menu() and not ui.is_editing()
+	return _in_focus and not _in_demo() and not (is_instance_valid(slide_view) and slide_view.visible) and not _cursor_released and not _import_dialog and not ui.is_menu() and not ui.is_editing()
 
 
 func _sync_mouse() -> void:

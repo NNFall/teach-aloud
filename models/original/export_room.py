@@ -136,6 +136,8 @@ for index, (minimum, maximum) in enumerate(window_sections, start=1):
         "pos": godot(Vector((-4.39, (minimum + maximum) / 2, 1.79))),
         "size": [.24, 1.84, round(maximum - minimum + .15, 6)],
     })
+# Godot builds the movable parts and board feed around this shared footprint.
+colliders.append({"id": "robot_lab", "pos": [-1.9, .405, 5.2], "size": [1.65, .81, .98]})
 for index in range(1, 6):
     solid(f"desk_{index}", by_prefix(f"Robotics bench {index},"), floor=floor_top)
     for result, side in enumerate((-1, 1), start=1):

@@ -69,9 +69,9 @@ static func read_profile(path: String) -> Dictionary:
 		var file := FileAccess.open(path + suffix, FileAccess.READ)
 		if file == null or file.get_length() > 262144:
 			continue
-		var data: Variant = JSON.parse_string(file.get_as_text())
-		if data is Dictionary:
-			return data
+		var parser := JSON.new()
+		if parser.parse(file.get_as_text()) == OK and parser.data is Dictionary:
+			return parser.data
 	return {}
 
 

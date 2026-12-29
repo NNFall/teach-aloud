@@ -4,9 +4,12 @@ signal event_happened(event: Dictionary)
 
 const REACH := 2.45
 const POINT_SECONDS := 8.0
+const PICKUP_SECONDS := 0.30
+const SHOW_SECONDS := 0.24
 const RUSSIAN := {
 	"blue_box": "синяя коробка", "red_box": "красная коробка", "cube": "кубик", "wheel": "колесо",
-	"motor": "мотор", "board_chip": "плата Arduino", "teacher_desk": "учительский стол", "teacher_chair": "учительский стул",
+	"motor": "мотор", "board_chip": "плата Arduino", "robot_lab": "полигон робота",
+	"teacher_desk": "учительский стол", "teacher_chair": "учительский стул",
 	"desk_1": "первая парта", "desk_2": "вторая парта", "desk_3": "третья парта", "desk_4": "четвёртая парта",
 	"desk_5": "пятая парта", "leo": "Лео", "max": "Макс", "laptop": "ноутбук", "board": "доска",
 	"floor": "пол", "corner_1": "передний левый угол", "corner_2": "дальний правый угол",
@@ -69,6 +72,11 @@ var _marker_material: StandardMaterial3D
 var _cues: InteractionCues
 var _held := ""
 var _holding_rot := Basis.IDENTITY
+var _display_rot := Basis.IDENTITY
+var _pickup_from := Transform3D.IDENTITY
+var _pickup_time := 0.0
+var _show_amount := 0.0
+var _face_clearance := Vector2.ZERO
 var _cube_turn: Tween
 
 
@@ -166,6 +174,7 @@ func interact() -> String:
 	var held: String = world.held_by("teacher")
 	if held.is_empty():
 		if world.items.has(id) and world.claim(id, "teacher"):
+			_sync_hold(id)
 			_emit("take", id)
 		elif id == "laptop":
 			return "present"
@@ -181,6 +190,7 @@ func interact() -> String:
 		return ""
 	if id in ["leo", "max"]:
 		if world.transfer_item(held, "teacher", id):
+			_sync_hold("")
 			_emit("give", held, id)
 			return ""
 		ui.notify("Руки ученика заняты.")
@@ -199,6 +209,7 @@ func interact() -> String:
 		ui.notify("Здесь нет свободного места для предмета.")
 		return ""
 	world.release_item(held, destination)
+	_sync_hold("")
 	_emit("place", held, place_id)
 	return ""
 
@@ -224,15 +235,18 @@ func point() -> String:
 
 func set_showing(value: bool) -> void:
 	var held: String = world.held_by("teacher")
-	if value and not showing and not held.is_empty():
-		_emit("show", held)
+	var was_showing := showing
 	showing = value and not held.is_empty()
+	if showing and not was_showing:
+		_emit("show", held)
 
 
 func rotate_held(motion: Vector2) -> void:
 	var held: String = world.held_by("teacher")
 	if held.is_empty():
 		return
+	if held != _held:
+		_sync_hold(held)
 	_holding_rot = (Basis(Vector3.UP, -motion.x * 0.009) * Basis(Vector3.RIGHT, -motion.y * 0.009) * _holding_rot).orthonormalized()
 
 
@@ -261,24 +275,84 @@ func _apply_cube_turn(radians: float, mesh: Node3D, pieces: Array) -> void:
 		piece.global_transform = mesh.global_transform * rotation * pair[1]
 
 
+func _sync_hold(held: String) -> void:
+	_held = held
+	_holding_rot = Basis.IDENTITY
+	_display_rot = Basis.IDENTITY
+	_pickup_time = 0.0
+	_show_amount = 0.0
+	player.set_hand_visible(not held.is_empty())
+	if held.is_empty():
+		showing = false
+		return
+	var source: Dictionary = world.items[held]
+	player.set_held_size(source.size)
+	_face_clearance = _face_in_view()
+	# Rotate about the centre. The game stores the pivot on the bottom.
+	_pickup_from = player.camera.global_transform.affine_inverse() * source.node.global_transform
+	_pickup_from.origin += _pickup_from.basis.y * source.size.y * 0.5
+
+
 func _update_hold(delta: float) -> void:
 	var held: String = world.held_by("teacher")
 	if held != _held:
-		_held = held
-		_holding_rot = Basis.IDENTITY
-		if player.has_method("set_hand_visible"):
-			player.set_hand_visible(not held.is_empty())
-		if not held.is_empty() and player.has_method("set_held_size"):
-			player.set_held_size(world.items[held]["size"])
+		_sync_hold(held)
 	if held.is_empty():
 		return
-	var grip: Transform3D = player.get_hold_transform(showing)
+	_pickup_time = minf(_pickup_time + delta, PICKUP_SECONDS)
+	_show_amount = move_toward(_show_amount, float(showing), delta / SHOW_SECONDS)
+	_display_rot = _display_rot.slerp(_holding_rot, 1.0 - exp(-27.0 * delta)).orthonormalized()
+	_face_clearance = _face_clearance.lerp(_face_in_view(), 1.0 - exp(-9.0 * delta))
+	var grip: Transform3D = player.get_hold_transform(showing, smoothstep(0.0, 1.0, _show_amount),
+		_display_rot, smoothstep(0.0, 1.0, _face_clearance.x), _face_clearance.y)
 	var entry: Dictionary = world.items[held]
 	var node: Node3D = entry["node"]
 	var size: Vector3 = entry["size"]
-	grip.basis = (grip.basis * _holding_rot).orthonormalized()
+	var progress := _pickup_time / PICKUP_SECONDS
+	if progress < 1.0:
+		grip = _reach_for(grip, size, smoothstep(0.15, 1.0, progress))
+	player.follow_grip(grip, progress)
 	grip.origin -= grip.basis.y * size.y * 0.5
-	node.global_transform = node.global_transform.interpolate_with(grip, 1.0 - exp(-13.0 * delta))
+	node.global_transform = grip
+
+
+func _reach_for(grip: Transform3D, size: Vector3, progress: float) -> Transform3D:
+	# Apply camera motion immediately. For a pupil behind us, receive the
+	# prop from below the frame rather than dragging it through the eye.
+	var camera: Camera3D = player.camera
+	var depth := -camera.to_local(grip.origin).z
+	var from_depth := -_pickup_from.origin.z
+	if from_depth <= camera.near + size.length() * 0.5:
+		grip.origin -= camera.global_basis.y * depth * (1.0 - progress)
+		return grip
+	var start := camera.global_transform * _pickup_from
+	# Ease in projected space: a tiny part on a distant table would otherwise
+	# cover most of its screen travel in just the last few frames.
+	var t := progress * from_depth / lerpf(depth, from_depth, progress)
+	var pose := start.interpolate_with(grip, t)
+	pose.origin.y += sin(PI * progress) * minf(0.065, depth * 0.14)
+	return pose
+
+
+func _face_in_view() -> Vector2:
+	var camera: Camera3D = player.camera
+	var frame := camera.get_viewport().get_visible_rect().size
+	var clearance := Vector2.ZERO
+	for pupil in world.pupils.values():
+		var eyes: Vector3 = pupil.eyes_transform().origin
+		if camera.is_position_behind(eyes):
+			continue
+		var point := camera.unproject_position(eyes) / frame
+		var across := smoothstep(0.52, 0.65, point.x) * (1.0 - smoothstep(0.86, 1.03, point.x))
+		var height := smoothstep(0.31, 0.48, point.y) * (1.0 - smoothstep(0.84, 1.03, point.y))
+		clearance.x = maxf(clearance.x, across * height)
+		# When looking up past a seated pupil, lowering the item alone can
+		# still cover their eyes. Use the wider side of the remaining space.
+		var chin := camera.unproject_position(eyes - Vector3.UP * 0.14).y / frame.y
+		var overlap := smoothstep(0.55, 0.61, chin) * across * height
+		if overlap > absf(clearance.y):
+			clearance.y = overlap if point.x < 0.78 else -overlap
+	return clearance
 
 
 func _update_cues(enabled: bool) -> void:
@@ -295,7 +369,7 @@ func _update_cues(enabled: bool) -> void:
 	var id := selected()
 	var free_item: bool = world.items.has(id) and str(world.items[id]["holder"]).is_empty()
 	if _in_reach():
-		if world.is_openable(id):
+		if world.is_openable(id) or id == "robot_lab":
 			_cues.reticle_state = 2
 		elif free_item or id in ["leo", "max", "laptop", "teacher_chair"]:
 			_cues.reticle_state = 1

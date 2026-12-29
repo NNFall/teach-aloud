@@ -4,6 +4,7 @@ extends Node
 signal availability(ok: bool, info: String)
 signal turn_received(data: Dictionary)
 signal analysis_received(data: Dictionary)
+signal recording_started
 signal speech_started(actor: String)
 signal speech_ended(actor: String)
 signal failed(kind: String, message: String)
@@ -13,10 +14,17 @@ signal audio_devices_changed(inputs: PackedStringArray, outputs: PackedStringArr
 const SPEECH_STREAM := preload("res://scripts/speech_stream.gd")
 const LIVE_VOICE := preload("res://scripts/live_voice.gd")
 const LIVE_RECONNECT_MS := 2000
+# Leave room for a complete commit in the outbound queue, even when
+# catching up after a late WebSocket handshake. Refill only after poll().
+const LIVE_PACKETS_PER_POLL := 8
 const SPEECH_RETRY_DELAY_MS: int = 350
 const OPERATION_RETRY_DELAY_MS: int = 450
 const MAX_RECORD_SECONDS: float = 30.0
 const MIN_RECORD_SECONDS: float = 0.20
+# Only inspect sound that cannot fit in the recording. Allow low-level noise
+# up to about 1% of PCM16 full scale, without changing samples or detecting speech.
+const OVERFLOW_QUIET_PEAK := 328
+const HOLD_GRACE_SECONDS := 1
 const MAX_IMAGE_CHARS: int = 4194304
 const HEALTH_INTERVAL: float = 10.0
 const DEVICE_INTERVAL: float = 1.5
@@ -83,7 +91,9 @@ var _slide_index: int = 0
 var _recorded_frames: int = 0
 var _recorded_pcm := PackedByteArray()
 var _recording_audible := false
-var _recording_limit_reached: bool = false
+var _quiet_overflow_frames := 0
+var _live_hold_deadline := 0
+var _capture_discarded := 0
 var _record_rate: int = 0
 var _resample_units: int = 0
 var _resample_sum: float = 0.0
@@ -96,14 +106,20 @@ var _live_available := false
 var _live: LIVE_VOICE
 var _live_retry_at := 0
 var _live_upload := false
+var _live_begin_attempted := false
+var _next_speech_settings: Dictionary = {}
+var _recording_speech_settings: Dictionary = {}
+var _live_packets_left := 0
 var _live_upload_cursor := 0
 var _live_turn_pcm := PackedByteArray()
-var _live_turn_context: Dictionary = {}
+var _live_commit: Dictionary = {}
 var _live_turn_deadline := 0
 var _voice_release_ms := 0
 var _voice_turn_ms := 0
+var _voice_first_pcm_ms := 0
 var _voice_turn_transport := ""
 var _voice_speech_transport := ""
+var last_voice_latency: Dictionary = {}
 
 
 func setup() -> void:
@@ -313,7 +329,7 @@ func _process(delta: float) -> void:
 		else:
 			_drain_capture()
 			_capture_no_frames += delta
-			if _recorded_frames == 0 and _capture_no_frames > 2.0:
+			if recording and _recorded_frames == 0 and _capture_no_frames > 2.0:
 				cancel_recording()
 				failed.emit("mic", "Микрофон не передаёт звук. Проверьте устройство и разрешения.")
 	_devices_elapsed += delta
@@ -359,12 +375,19 @@ func _process_live() -> void:
 	if _live != null:
 		var current: LIVE_VOICE = _live
 		var keepalive := _live_turn_deadline == 0 and not _speech_uses_live
-		for event: Dictionary in current.poll(keepalive):
+		var events := current.poll(keepalive)
+		_live_packets_left = LIVE_PACKETS_PER_POLL
+		for event: Dictionary in events:
 			if _live != current:
 				break
 			_on_live_event(event)
 		if _live == current and (not current.is_opening_or_open() or (_live_turn_deadline != 0 and Time.get_ticks_msec() >= _live_turn_deadline)):
 			_on_live_disconnect()
+		if _live == current and recording:
+			_try_live_recording()
+			_flush_live_pcm(false)
+		elif _live == current and _live_upload and _live_turn_deadline != 0:
+			_finish_live_upload()
 	if _live == null and _live_available and _live_focused and connected and Time.get_ticks_msec() >= _live_retry_at:
 		_live = LIVE_VOICE.new()
 		if not _live.open(_base_url, _headers()):
@@ -378,6 +401,9 @@ func _on_live_event(event: Dictionary) -> void:
 		if _is_blocked_error(code, event, HTTPRequest.RESULT_SUCCESS):
 			_block_service(_safe_server_error(code, event))
 			return
+		if _live_upload and _live_turn_deadline != 0:
+			_on_live_disconnect()
+			return
 		if _live_turn_deadline != 0:
 			_clear_live_turn()
 			_operation_retried = true
@@ -387,7 +413,7 @@ func _on_live_event(event: Dictionary) -> void:
 			# Retain the recording for HTTP when the user releases the button.
 			_retire_live()
 			return
-	if kind == "turn" and _live_turn_deadline != 0:
+	if kind == "turn" and _live_turn_deadline != 0 and not _live_upload:
 		_clear_live_turn()
 		_reset_operation()
 		var data: Variant = event.get("data")
@@ -404,16 +430,18 @@ func _on_live_event(event: Dictionary) -> void:
 		return
 	if _speech_uses_live and _speech_stream != null and kind in ["start", "audio", "done", "error"]:
 		_speech_stream.accept_event(event)
+		_mark_stream_pcm()
 
 
 func _on_live_disconnect() -> void:
+	var committed := not _live_upload
 	_retire_live()
 	if _live_turn_deadline != 0:
 		var pcm := _live_turn_pcm
-		var context := _live_turn_context
+		var commit := _live_commit
 		_clear_live_turn()
 		_reset_operation()
-		_post_recorded_turn(pcm, context, "", true)
+		_post_recorded_turn(pcm, commit.context, commit.get("slide_image", ""), committed)
 	elif _speech_uses_live and _speech_stream != null and not _speech_stream.finished:
 		_on_speech_failure(0, null, HTTPRequest.RESULT_CONNECTION_ERROR)
 
@@ -427,8 +455,9 @@ func _retire_live() -> void:
 
 
 func _clear_live_turn() -> void:
+	_live_upload = false
 	_live_turn_pcm = PackedByteArray()
-	_live_turn_context = {}
+	_live_commit = {}
 	_live_turn_deadline = 0
 
 
@@ -442,6 +471,7 @@ func _reset_live_connection() -> void:
 		_reset_operation()
 		failed.emit("turn", "Голосовой запрос прерван. Повторите фразу.")
 	if had_speech:
+		_clear_latency()
 		_reset_speech_request()
 		_end_playback()
 		failed.emit("speak", "Озвучивание прервано. Реплика показана текстом.")
@@ -568,7 +598,21 @@ func send_text(text: String, context: Dictionary, image: String = "") -> void:
 	_submit_or_queue_turn(body)
 
 
+func set_next_speech_settings(actor: String, speed: float) -> void:
+	# Only a hint for the next recording. The actual speak request is authoritative.
+	_next_speech_settings = {}
+	if actor in ["leo", "max"] and is_finite(speed) and speed >= 0.25 and speed <= 1.5:
+		_next_speech_settings = {"actor": actor, "speed": speed}
+
+
+func _take_speech_settings() -> Dictionary:
+	var settings := _next_speech_settings
+	_next_speech_settings = {}
+	return settings
+
+
 func start_recording(pointer: bool = false) -> void:
+	var settings := _take_speech_settings()
 	if recording:
 		return
 	# Pointer mode is called only by the HUD microphone button; both triggers must remain held.
@@ -582,8 +626,9 @@ func start_recording(pointer: bool = false) -> void:
 	if rate < 8000:
 		failed.emit("mic", "Микрофон недоступен. Проверьте устройство и разрешения.")
 		return
-	if _begin_pcm_stream("pointer" if pointer else "space", rate):
+	if _begin_pcm_stream("pointer" if pointer else "space", rate, settings):
 		_capture.clear_buffer()
+		_capture_discarded = _capture.get_discarded_frames()
 		_mic_player.play()
 
 
@@ -592,10 +637,17 @@ func _trigger_held() -> bool:
 
 
 func begin_recording() -> bool:
-	return _begin_pcm_stream("synthetic", LIVE_VOICE.RATE)
+	return _begin_pcm_stream("synthetic", LIVE_VOICE.RATE, _take_speech_settings())
 
 
-func _begin_pcm_stream(trigger: String, rate: int) -> bool:
+func record_remaining() -> int:
+	if not recording or _record_rate <= 0:
+		return -1
+	var frames_left := int(MAX_RECORD_SECONDS * _record_rate) - _recorded_frames
+	return maxi(0, ceili(float(frames_left) / _record_rate))
+
+
+func _begin_pcm_stream(trigger: String, rate: int, settings: Dictionary = {}) -> bool:
 	if recording:
 		return false
 	if _closing or _blocked or not connected or not _live_focused:
@@ -610,35 +662,73 @@ func _begin_pcm_stream(trigger: String, rate: int) -> bool:
 	stop_audio()
 	_clear_latency()
 	_clear_recording()
+	_recording_speech_settings = settings
+	_live_begin_attempted = false
+	_live_upload_cursor = 0
+	_live_hold_deadline = Time.get_ticks_msec() + int((MAX_RECORD_SECONDS + HOLD_GRACE_SECONDS) * 1000)
 	_capture_no_frames = 0.0
 	_record_rate = rate
 	recording_trigger = trigger
+	recording_started.emit()
 	recording = true
-	if is_live_ready():
-		_live_upload = _live.send({"type": "begin"})
-		if not _live_upload:
-			_retire_live()
+	_try_live_recording()
 	return true
 
 
-func _drain_capture(report_limit: bool = true) -> void:
+func _try_live_recording() -> void:
+	# Don't keep the server's recording slot while the teacher holds the key
+	# in silence. A valid recording stays local until release, then uses HTTP.
+	if Time.get_ticks_msec() >= _live_hold_deadline:
+		_cancel_live_upload()
+		return
+	# A failed or interrupted upload stays on the HTTP fallback for this turn.
+	if _live_begin_attempted or not is_live_ready() or busy:
+		return
+	_live_begin_attempted = true
+	var event := {"type": "begin"}
+	event.merge(_recording_speech_settings)
+	_live_upload = _live.send(event)
+	if not _live_upload:
+		_retire_live()
+
+
+func _drain_capture() -> void:
 	if not recording or _capture == null:
 		return
-	var available: int = _capture.get_frames_available()
-	if available <= 0:
+	if _capture.get_discarded_frames() > _capture_discarded:
+		cancel_recording()
+		failed.emit("mic", "Часть записи потеряна. Повтори фразу, я подожду.")
 		return
-	var limit: int = int(MAX_RECORD_SECONDS * _record_rate)
-	var allowed: int = mini(available, maxi(0, limit - _recorded_frames))
+	var available: int = _capture.get_frames_available()
+	if available > 0:
+		_accept_capture(_capture.get_buffer(available))
+
+
+func _accept_capture(chunk: PackedVector2Array) -> void:
+	var allowed := mini(chunk.size(), int(MAX_RECORD_SECONDS * _record_rate) - _recorded_frames)
+	for i in range(allowed, chunk.size()):
+		var frame := chunk[i]
+		if absf((frame.x + frame.y) * 0.5) > OVERFLOW_QUIET_PEAK / 32767.0:
+			_cancel_overflow()
+			return
 	if allowed > 0:
-		var chunk: PackedVector2Array = _capture.get_buffer(allowed)
-		_recorded_frames += chunk.size()
-		_append_capture_pcm(chunk)
-	if _recorded_frames >= limit and not _recording_limit_reached:
-		_recording_limit_reached = true
-		_mic_player.stop()
-		_capture.clear_buffer()
-		if report_limit:
-			failed.emit("mic", "Достигнут предел записи — 30 секунд. Отпустите кнопку, чтобы отправить фразу.")
+		_recorded_frames += allowed
+		_append_capture_pcm(chunk if allowed == chunk.size() else chunk.slice(0, allowed))
+	_count_quiet_overflow(chunk.size() - allowed)
+
+
+func _cancel_overflow() -> void:
+	cancel_recording()
+	failed.emit("mic", "Запись длиннее 30 секунд. Скажи короче, я подожду.")
+
+
+func _count_quiet_overflow(frames: int) -> void:
+	if frames <= 0 or _live_hold_deadline == 0:
+		return
+	_quiet_overflow_frames += frames
+	if _quiet_overflow_frames >= _record_rate * HOLD_GRACE_SECONDS:
+		_live_hold_deadline = 0
+		_cancel_live_upload()
 
 
 func _append_capture_pcm(chunk: PackedVector2Array) -> void:
@@ -667,10 +757,14 @@ func feed_recording_pcm16(chunk: PackedByteArray) -> void:
 	if not recording or recording_trigger != "synthetic" or chunk.size() % 2 != 0:
 		return
 	var allowed := mini(chunk.size(), (int(MAX_RECORD_SECONDS * LIVE_VOICE.RATE) - _recorded_frames) * 2)
-	if allowed <= 0:
-		return
-	_recorded_frames += allowed >> 1
-	_store_pcm(chunk if allowed == chunk.size() else chunk.slice(0, allowed))
+	for i in range(allowed, chunk.size(), 2):
+		if absi(chunk.decode_s16(i)) > OVERFLOW_QUIET_PEAK:
+			_cancel_overflow()
+			return
+	if allowed > 0:
+		_recorded_frames += allowed >> 1
+		_store_pcm(chunk if allowed == chunk.size() else chunk.slice(0, allowed))
+	_count_quiet_overflow((chunk.size() - allowed) >> 1)
 
 
 func _store_pcm(pcm: PackedByteArray) -> void:
@@ -684,21 +778,47 @@ func _store_pcm(pcm: PackedByteArray) -> void:
 
 
 func _flush_live_pcm(include_tail: bool) -> void:
-	while _live_upload and _live_upload_cursor < _recorded_pcm.size():
-		var count: int = mini(_recorded_pcm.size() - _live_upload_cursor, LIVE_VOICE.PACKET_BYTES)
+	var pcm := _live_turn_pcm if include_tail else _recorded_pcm
+	while _live_upload and _live_packets_left > 0 and _live_upload_cursor < pcm.size():
+		var count: int = mini(pcm.size() - _live_upload_cursor, LIVE_VOICE.PACKET_BYTES)
 		if count < LIVE_VOICE.PACKET_BYTES and not include_tail:
 			return
-		if not _live.send_pcm(_recorded_pcm.slice(_live_upload_cursor, _live_upload_cursor + count)):
-			_retire_live()
+		if not _live.send_pcm(pcm.slice(_live_upload_cursor, _live_upload_cursor + count)):
+			_on_live_disconnect()
 			return
 		_live_upload_cursor += count
+		_live_packets_left -= 1
+
+
+func _finish_live_upload() -> void:
+	_flush_live_pcm(true)
+	if not _live_upload or _live_upload_cursor < _live_turn_pcm.size():
+		return
+	if not _live.send(_live_commit):
+		_on_live_disconnect()
+		return
+	_live_upload = false
+
+
+func _input(event: InputEvent) -> void:
+	# Stamp the input event before the session gathers the scene context.
+	# The parent still owns release, validation and the actual commit.
+	if not recording or event.is_pressed():
+		return
+	if recording_trigger == "space" and event is InputEventKey and (event.physical_keycode == KEY_SPACE or event.keycode == KEY_SPACE):
+		_voice_release_ms = Time.get_ticks_msec()
+	elif recording_trigger == "pointer" and event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		_voice_release_ms = Time.get_ticks_msec()
 
 
 func finish_recording(context: Dictionary, image: String = "") -> void:
 	if not recording or recording_trigger == "synthetic" or _trigger_held():
 		return
-	_voice_release_ms = Time.get_ticks_msec()
-	_drain_capture(false)
+	if _voice_release_ms == 0:
+		_voice_release_ms = Time.get_ticks_msec()
+	_drain_capture()
+	if not recording:
+		return
 	_mic_player.stop()
 	_capture.clear_buffer()
 	_end_pcm_stream(context, image)
@@ -726,19 +846,22 @@ func _end_pcm_stream(context: Dictionary, image: String) -> void:
 		cancel_recording()
 		failed.emit("mic", "Микрофон не передал звук. Проверьте разрешение и устройство.")
 		return
-	if _live_upload and image.is_empty():
-		_flush_live_pcm(true)
-		if _live_upload and _live.send({"type": "commit", "context": context}):
-			_live_upload = false
+	if _live_upload:
+		var commit := {"type": "commit", "context": context.duplicate(true)}
+		if not image.is_empty():
+			commit["slide_image"] = image
+			var slide: Variant = context.get("slide")
+			if not slide is Dictionary or slide.get("active") != true or not _live.can_send_slide(commit):
+				_cancel_live_upload()
+		if _live_upload:
 			_live_turn_pcm = _recorded_pcm
-			_live_turn_context = context.duplicate(true)
+			_live_commit = commit
 			_live_turn_deadline = Time.get_ticks_msec() + int(_turn_timeout * 1000.0)
 			_operation_kind = "turn"
 			busy = true
 			_clear_recording()
+			_finish_live_upload()
 			return
-		_retire_live()
-	_cancel_live_upload()
 	var pcm := _recorded_pcm
 	_clear_recording()
 	_post_recorded_turn(pcm, context, image)
@@ -757,6 +880,10 @@ func _post_recorded_turn(pcm: PackedByteArray, context: Dictionary, image: Strin
 
 
 func cancel_recording() -> void:
+	# After release the remaining packets belong to a submitted turn. A late
+	# button cancellation must not strand it waiting for an unsent commit.
+	if _live_turn_deadline != 0:
+		return
 	_clear_latency()
 	_cancel_live_upload()
 	if _mic_player != null:
@@ -775,13 +902,14 @@ func _cancel_live_upload() -> void:
 
 
 func _clear_recording() -> void:
+	_recording_speech_settings = {}
 	_recorded_pcm = PackedByteArray()
 	_recorded_frames = 0
 	_recording_audible = false
-	_recording_limit_reached = false
+	_quiet_overflow_frames = 0
+	_live_hold_deadline = 0
 	_resample_units = 0
 	_resample_sum = 0.0
-	_live_upload_cursor = 0
 
 
 func _submit_or_queue_turn(body: Dictionary) -> void:
@@ -816,6 +944,7 @@ func speak(actor: String, text: String, speed: float = 1.0) -> void:
 
 func _start_speech_request() -> void:
 	_speech_retry_at = 0
+	_voice_first_pcm_ms = 0
 	if _speech_attempt == 0 and is_live_ready() and _speech_actor in ["leo", "max"]:
 		var message: Dictionary = _speech_payload.duplicate()
 		message.erase("stream")
@@ -850,6 +979,7 @@ func _process_speech() -> void:
 	if stream == null:
 		return
 	stream.poll()
+	_mark_stream_pcm()
 	if stream.finished and not stream.succeeded:
 		_on_speech_failure(stream.response_code, stream.error_data, stream.result, stream.source_mismatch)
 		return
@@ -889,6 +1019,7 @@ func _reset_speech_request() -> void:
 
 func stop_audio() -> void:
 	if _operation_kind == "speak":
+		_clear_latency()
 		if _speech_stream != null or _speech_retry_at != 0:
 			_reset_speech_request()
 		else:
@@ -927,6 +1058,22 @@ func _cache_spoken_line(audio: AudioStreamWAV, actor: String, text: String, spee
 	_last_spoken_actor = actor
 	_last_spoken_text = text
 	_last_spoken_speed = speed
+
+
+# Keep only the most recent complete line from each of the two conversations
+# in memory. An interrupted or still streaming reply is never a replay.
+func take_replay() -> Dictionary:
+	var clip := {"audio": _last_spoken_audio, "actor": _last_spoken_actor, "text": _last_spoken_text, "speed": _last_spoken_speed}
+	_last_spoken_audio = null
+	_last_spoken_actor = ""
+	_last_spoken_text = ""
+	_last_spoken_speed = 1.0
+	return clip
+
+
+func restore_replay(clip: Dictionary) -> void:
+	if not _closing:
+		_cache_spoken_line(clip.audio, clip.actor, clip.text, clip.speed)
 
 
 func last_spoken_actor() -> String:
@@ -1056,7 +1203,9 @@ func _cancel_operation() -> void:
 
 
 func cancel_service_requests() -> void:
+	_next_speech_settings = {}
 	cancel_recording()
+	_clear_latency()
 	_retire_live()
 	_clear_live_turn()
 	_pending_turn.clear()
@@ -1336,6 +1485,8 @@ func _play_stream(stream: AudioStreamWAV, actor: String, replaying: bool, text: 
 	if _speech_player == null:
 		return false
 	stop_audio()
+	if not replaying and _voice_turn_ms != 0:
+		_voice_first_pcm_ms = Time.get_ticks_msec()
 	_speech_player.stream = stream
 	_playing_actor = actor
 	_playing_replay = replaying
@@ -1360,13 +1511,33 @@ func _receive_turn(data: Dictionary, transport: String) -> void:
 		_voice_turn_ms = Time.get_ticks_msec()
 		_voice_turn_transport = transport
 		print("voice_latency turn_transport=%s release_to_turn_ms=%d" % [transport, _voice_turn_ms - _voice_release_ms])
+		if data.get("uncertain", false):
+			_clear_latency()
 	turn_received.emit(data)
+
+
+func _mark_stream_pcm() -> void:
+	if _voice_turn_ms != 0 and _voice_first_pcm_ms == 0 and not _speech_stream.pcm.is_empty():
+		_voice_first_pcm_ms = Time.get_ticks_msec()
 
 
 func _emit_speech_started(actor: String) -> void:
 	if not _playing_replay and _voice_turn_ms != 0:
 		var now := Time.get_ticks_msec()
-		print("voice_latency turn_transport=%s speech_transport=%s release_to_turn_ms=%d turn_to_speech_started_ms=%d release_to_speech_started_ms=%d" % [_voice_turn_transport, _voice_speech_transport, _voice_turn_ms - _voice_release_ms, now - _voice_turn_ms, now - _voice_release_ms])
+		# Device timing is an estimate, not a measurement of acoustic onset.
+		var output_ms := maxi(0, roundi(1000.0 * (AudioServer.get_time_to_next_mix() + AudioServer.get_output_latency())))
+		last_voice_latency = {
+			"turn_transport": _voice_turn_transport, "speech_transport": _voice_speech_transport,
+			"release_to_turn_ms": _voice_turn_ms - _voice_release_ms,
+			"turn_to_speech_started_ms": now - _voice_turn_ms,
+			"release_to_speech_started_ms": now - _voice_release_ms,
+			"release_to_first_pcm_ms": _voice_first_pcm_ms - _voice_release_ms,
+			"release_to_output_estimate_ms": now - _voice_release_ms + output_ms,
+		}
+		var fields := PackedStringArray()
+		for key: String in last_voice_latency:
+			fields.append("%s=%s" % [key, last_voice_latency[key]])
+		print("voice_latency " + " ".join(fields))
 		_clear_latency()
 	speech_started.emit(actor)
 
@@ -1374,7 +1545,9 @@ func _emit_speech_started(actor: String) -> void:
 func _clear_latency() -> void:
 	_voice_release_ms = 0
 	_voice_turn_ms = 0
+	_voice_first_pcm_ms = 0
 	_voice_turn_transport = ""
+	_voice_speech_transport = ""
 
 func shutdown() -> void:
 	if _closing:

@@ -1,8 +1,12 @@
 extends RefCounted
 
+var emphasis := 0.0
+
 var _eyes: Array[Node3D] = []
 var _pupils: Array[Node3D] = []
 var _brows: Array[Node3D] = []
+var _lids: Array[Node3D] = []
+var _closed_eyes: Array[Node3D] = []
 var _rest: Dictionary = {}
 var _mouth_open: Node3D
 var _mouth_smile: Node3D
@@ -11,6 +15,8 @@ var _blink_start: float = -1.0
 var _blink_count: int = 0
 var _personality: float = 0.0
 var _gaze := Vector2.ZERO
+var _glance := Vector2.ZERO
+var _next_glance := 0.0
 var _expression: float = 0.0
 var _mouth: float = 0.0
 var _mouth_width: float = 0.0
@@ -29,6 +35,11 @@ func setup(model: Node3D, second: bool) -> void:
 		_eyes.append(_find(model, "Eye" + side))
 		_pupils.append(_find(model, "Pupil" + side))
 		_brows.append(_find(model, "Brow" + side))
+		_lids.append(_find(model, "Lid" + side))
+		var line := _find(model, "Blink" + side)
+		_closed_eyes.append(line)
+		if line != null:
+			line.hide()
 	_mouth_open = _find(model, "MouthOpen")
 	_mouth_smile = _find(model, "MouthSmile")
 	if _mouth_open != null:
@@ -52,14 +63,17 @@ func set_speech(playback: AudioStreamPlayer) -> void:
 
 
 func tick(delta: float, now: float, focus: Vector2, engaged: float) -> void:
-	_update_eyes(delta, now, focus, engaged)
 	_update_mouth(delta)
+	# Follow broad phrases for the brows and head. Only the mouth tracks
+	# individual syllables, and silence never creates lip motion.
+	emphasis = lerpf(emphasis, _mouth, 1.0 - exp(-8.0 * delta))
+	_update_eyes(delta, now, focus, minf(1.0, engaged + emphasis * 0.35))
 
 
 func _find(model: Node3D, tag: String) -> Node3D:
 	var node := model.find_child(tag, true, false) as Node3D
 	if node != null:
-		_rest[node] = {"scale": node.scale, "position": node.position}
+		_rest[node] = {"scale": node.scale, "position": node.position, "roll": node.rotation.z}
 	return node
 
 
@@ -73,16 +87,29 @@ func _update_eyes(delta: float, now: float, focus: Vector2, engaged: float) -> v
 	var blink := 0.0
 	if _blink_start >= 0.0 and blink_time <= 0.181:
 		blink = smoothstep(0.0, 0.063, blink_time) * (1.0 - smoothstep(0.087, 0.181, blink_time))
-	var idle := Vector2(sin(now * 1.63 + _personality), cos(now * 1.24 + _personality)) * 0.00042
-	_gaze = _gaze.lerp(focus + idle, 1.0 - exp(-19.0 * delta))
+	# Rest on one point for a moment, then make a tiny shared eye movement.
+	# Use different deterministic rhythms so both pupils never move in sync.
+	if now >= _next_glance:
+		_glance = Vector2(sin(now * 7.83 + _personality), cos(now * 4.64 + _personality)) * 0.00064
+		_next_glance = now + 0.70 + sin(now * 3.2 + _personality) * 0.24
+	var target := (focus + _glance * (1.0 - engaged * 0.75)).clamp(
+		Vector2(-0.0055, -0.0028), Vector2(0.0055, 0.0028))
+	_gaze = _gaze.lerp(target, 1.0 - exp(-34.0 * delta))
 	_expression = lerpf(_expression, engaged, 1.0 - exp(-8.0 * delta))
 
 	for i in range(2):
+		var line := _closed_eyes[i]
+		if line != null:
+			line.visible = blink >= 0.68
+		var lid := _lids[i]
+		if lid != null:
+			var start: Vector3 = _rest[lid]["position"]
+			lid.position = start + Vector3.UP * (_expression * 0.0015 - blink * 0.008)
 		var eye := _eyes[i]
 		if eye != null:
 			var scale_at_rest: Vector3 = _rest[eye]["scale"]
-			eye.scale = scale_at_rest * Vector3(1, lerpf(1.0, 0.018, blink), 1)
-			eye.visible = blink < 0.982
+			eye.scale = scale_at_rest * Vector3(1, lerpf(1.0 + _expression * 0.042, 0.018, blink), 1)
+			eye.visible = blink < (0.68 if line != null else 0.982)
 		var pupil := _pupils[i]
 		if pupil != null:
 			var start: Vector3 = _rest[pupil]["position"]
@@ -90,7 +117,8 @@ func _update_eyes(delta: float, now: float, focus: Vector2, engaged: float) -> v
 		var brow := _brows[i]
 		if brow != null:
 			var start: Vector3 = _rest[brow]["position"]
-			var lift := _expression * (0.0058 if i == 0 else 0.0040)
+			var lift := _expression * (0.0065 if i == int(_personality) else 0.0042)
+			brow.rotation.z = float(_rest[brow]["roll"]) + (0.066 if i == 0 else -0.066) * _expression
 			brow.position = start + Vector3.UP * (lift - blink * 0.0015)
 
 
@@ -104,8 +132,11 @@ func _update_mouth(delta: float) -> void:
 
 	var base: Vector3 = _rest[_mouth_open]["scale"]
 	_mouth_open.scale = base * Vector3(lerpf(0.75, 1.20, _mouth_width), lerpf(1.0, 5.2, _mouth), 1.0)
-	_mouth_open.visible = _mouth > 0.10
+	# Hysteresis stops the smile flashing between neighbouring syllables.
+	_mouth_open.visible = _mouth > (0.064 if _mouth_open.visible else 0.105)
 	if _mouth_smile != null:
+		var smile: Vector3 = _rest[_mouth_smile]["scale"]
+		_mouth_smile.scale = smile * Vector3(1.0 + _expression * 0.095, 0.82 + _expression * 0.27, 1.0)
 		_mouth_smile.visible = not _mouth_open.visible
 
 

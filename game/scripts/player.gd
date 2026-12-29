@@ -32,6 +32,8 @@ var _saved_standing_position = Vector3.ZERO
 var _saved_standing_yaw = 0.0
 var _saved_standing_pitch = 0.0
 var _held_size = Vector3(0.08, 0.08, 0.08)
+var _hold_sphere := SphereShape3D.new()
+var _hold_sweep := PhysicsShapeQueryParameters3D.new()
 var _chair_exceptions: Array[PhysicsBody3D] = []
 
 var _transitioning = false
@@ -74,6 +76,10 @@ func _ready() -> void:
 	_hand = HandScript.new()
 	_hand.name = "HoldingHand"
 	camera.add_child(_hand)
+	_hold_sweep.shape = _hold_sphere
+	_hold_sweep.collision_mask = COLLISION_MASK
+	_hold_sweep.exclude = [get_rid()]
+	_hold_sweep.margin = 0.006
 
 
 func setup(seat: Vector3) -> void:
@@ -191,6 +197,9 @@ func query_hit(max_distance: float = 8.0) -> Dictionary:
 
 func set_held_size(value: Vector3) -> void:
 	_held_size = Vector3(maxf(absf(value.x), 0.03), maxf(absf(value.y), 0.03), maxf(absf(value.z), 0.03))
+	# Include the hand and room trim (the poster projects in front of its
+	# wall collider), even when carrying only the tiny puzzle cube.
+	_hold_sphere.radius = clampf(_held_size.length() * 0.5, 0.16, BODY_RADIUS - 0.045)
 	if is_instance_valid(_hand):
 		_hand.call("set_held_size", _held_size)
 
@@ -200,41 +209,64 @@ func set_hand_visible(value: bool) -> void:
 		_hand.visible = value
 
 
-func get_hold_transform(showing: bool = false) -> Transform3D:
+func get_hold_transform(showing: bool = false, amount: float = -1.0, turn: Basis = Basis.IDENTITY,
+		face: float = 0.0, sidestep: float = 0.0) -> Transform3D:
 	if camera == null or not camera.is_inside_tree():
 		return Transform3D.IDENTITY
-	var extra = clampf(maxf(_held_size.x, maxf(_held_size.y, _held_size.z)) - 0.08, 0.0, 0.34)
-	var local_target = Vector3(0.29, -0.23, -0.61 - extra * 0.65)
-	if showing:
-		local_target = Vector3(0.02, -0.10, -0.40 - extra * 0.90)
-	var origin = camera.global_position
-	var desired = camera.to_global(local_target)
-	var ray_direction = (desired - origin).normalized()
-	var target_distance = origin.distance_to(desired)
-	# A half-diagonal covers the corners even while the interaction layer rotates
-	# the item. Probe the centre, sides and diagonals for narrow obstacles.
-	var radius = _held_size.length() * 0.5
-	var safe_distance = target_distance
-	var right = camera.global_transform.basis.x
-	var up = camera.global_transform.basis.y
-	var offsets = [Vector3.ZERO, right * radius * 0.8, -right * radius * 0.8, up * radius * 0.8, -up * radius * 0.8,
-		(right + up) * radius * 0.56, (right - up) * radius * 0.56,
-		(-right + up) * radius * 0.56, (-right - up) * radius * 0.56]
-	for offset in offsets:
-		var start: Vector3 = origin + offset
-		var finish: Vector3 = desired + offset + ray_direction * radius
-		var query = PhysicsRayQueryParameters3D.create(start, finish, COLLISION_MASK, [get_rid()])
-		query.collide_with_bodies = true
-		query.collide_with_areas = false
-		var hit = get_world_3d().direct_space_state.intersect_ray(query)
-		if not hit.is_empty():
-			var hit_position: Vector3 = hit["position"]
-			safe_distance = minf(safe_distance, maxf(0.10, start.distance_to(hit_position) - radius - 0.015))
-	var grip = origin + ray_direction * safe_distance
-	var display_rotation = Basis.from_euler(Vector3(deg_to_rad(10.0), deg_to_rad(-15.0), 0.0))
-	if is_instance_valid(_hand):
-		_hand.call("follow_grip", camera.to_local(grip))
-	return Transform3D(camera.global_transform.basis * display_rotation, grip)
+	if amount < 0.0:
+		amount = float(showing)
+	# Tilt a flat board up and turn a narrow wheel towards the eye.
+	var tilt := 0.50 if _held_size.y < _held_size.z * 0.55 else 0.13
+	var yaw := 0.53 if _held_size.x < _held_size.z * 0.65 else -0.18
+	var pose := turn * Basis.from_euler(Vector3(tilt, yaw, 0.0))
+	var view := camera.get_viewport().get_visible_rect().size
+	# Keep the carry pose low. On a narrow window there is less space
+	# between the crosshair and the right edge to bring a wide prop forward.
+	var narrow := 1.0 - smoothstep(1.0, 1.66, view.aspect())
+	var anchor := Vector2(0.764, 0.675).lerp(Vector2(0.707 + narrow * 0.046, 0.585), amount)
+	anchor = anchor.lerp(Vector2(0.789, 0.695).lerp(Vector2(0.766, 0.674), amount), face)
+	anchor.x = lerpf(anchor.x, 0.878 if sidestep > 0 else 0.631, absf(sidestep))
+	var half_height := tan(deg_to_rad(camera.fov) * 0.5)
+	var half_width := half_height * view.aspect()
+	var ray := Vector3((2.0 * anchor.x - 1.0) * half_width, (1.0 - 2.0 * anchor.y) * half_height, -1)
+	var span: float = _held_size.length()
+	var carry := maxf(0.39 + span * 0.65, 2.14 * span)
+	var show := maxf(0.234 + span * 0.42, 1.48 * span)
+	var depth := lerpf(carry, show, amount)
+	# Project the oriented half-extents against the screen boundaries.
+	# Set the minimum distance that leaves room for the reticle and the HUD.
+	var right := half_width * lerpf(lerpf(0.868, 0.935, amount), 0.95 if sidestep > 0 else 0.425, absf(sidestep))
+	var left := half_width * lerpf(lerpf(0.275, 0.113, amount), 0.604 if sidestep > 0 else 0.113, absf(sidestep))
+	var top := half_height * lerpf(0.21, -0.115, face)
+	var bottom := -half_height * 0.68
+	var half_size: Vector3 = _held_size * 0.5
+	var local := pose.transposed()
+	depth = maxf(depth, (local * Vector3(1, 0, right)).abs().dot(half_size) / (right - ray.x))
+	depth = maxf(depth, (local * Vector3(1, 0, left)).abs().dot(half_size) / (ray.x - left))
+	depth = maxf(depth, (local * Vector3(0, 1, top)).abs().dot(half_size) / (top - ray.y))
+	depth = maxf(depth, (local * Vector3(0, 1, bottom)).abs().dot(half_size) / (ray.y - bottom))
+	var motion := camera.global_basis * (ray * depth)
+	var compression := _foreground_scale(motion, span * 0.5, depth)
+	return Transform3D((camera.global_basis * pose).scaled(Vector3.ONE * compression),
+		camera.global_position + motion * compression)
+
+
+func _foreground_scale(motion: Vector3, radius: float, depth: float) -> float:
+	# A swept sphere also catches thin obstacles between the old corner rays.
+	# Move the hand and prop towards the camera together, preserving their
+	# apparent size. Only a held object (with collisions disabled) is scaled.
+	_hold_sweep.transform = Transform3D(Basis.IDENTITY, camera.global_position)
+	_hold_sweep.motion = motion
+	var sweep := get_world_3d().direct_space_state.cast_motion(_hold_sweep)
+	# Framing a large box near a screen edge must not stretch the arms
+	# through a desk or put the object several metres away from the teacher.
+	var reach := minf(1.0, 0.82 / motion.length())
+	var available := reach if sweep.is_empty() else minf(sweep[0], reach)
+	return maxf(available, (camera.near + 0.012) / (depth - radius))
+
+
+func follow_grip(grip: Transform3D, progress: float) -> void:
+	_hand.call("follow_grip", camera.global_transform.affine_inverse() * grip, progress)
 
 
 func set_seated(value: bool) -> void:
@@ -257,7 +289,9 @@ func set_seated(value: bool) -> void:
 	var requested_yaw = PI if value else _saved_standing_yaw
 	_to_yaw = _from_yaw + wrapf(requested_yaw - _from_yaw, -PI, PI)
 	_from_pitch = camera.rotation.x
-	_to_pitch = deg_to_rad(-9.0) if value else _saved_standing_pitch
+	# Aim just inside the laptop collider. At nine degrees the ray grazes
+	# the upper edge and tiny differences in floor contact make E miss.
+	_to_pitch = deg_to_rad(-14.0) if value else _saved_standing_pitch
 	_from_eye = camera.position.y
 	_to_eye = SEATED_EYE if value else STANDING_EYE
 	_from_height = _height

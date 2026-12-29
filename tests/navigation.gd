@@ -90,6 +90,10 @@ func _test() -> void:
 		if not delivery.get("ok", false) or world.target_position("blue_box").distance_to(drop) > 0.003:
 			_bad("carry to %s: %s desired %s" % [corner, delivery, drop])
 			return
+		for item in world.describe_items():
+			if item.id == "blue_box" and item.surface != corner:
+				_bad("wrong location for a follow-up about " + corner)
+				return
 		print("blue box placed at %s: %s" % [corner, drop])
 
 	world.release_item("blue_box", Vector3(-2.87, 0.005, 4.25))
