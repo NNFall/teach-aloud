@@ -158,6 +158,16 @@ class ClassroomTests(unittest.TestCase):
             result = Lesson(api).turn({"text": words, "context": classroom()})
             self.assertEqual((result["speech"], result["actions"]), (answer, []))
 
+    def test_slide_marker_is_a_pair_of_bounded_coordinates_only(self):
+        for value in ([0, 100], [52, 18]):
+            slide = {"active": True, "pointer": value, "extra": "not for model"}
+            self.assertEqual(model_context(classroom(slide=slide))["slide"], {"pointer": value})
+        for bad in ([2, 101], [-1, 23], [True, 1], ["42", 88], [23.8, 72], [70], {}, None):
+            slide = {"active": True, "pointer": bad, "index": 2}
+            self.assertEqual(model_context(classroom(slide=slide))["slide"], {"index": 2})
+        slide = {"active": False, "pointer": [12, 4]}
+        self.assertNotIn("slide", model_context(classroom(slide=slide)))
+
     def test_demo_whitelist_and_current_facts(self):
         context = classroom(robot_demo={**DEMO, "unused": "data"})
         self.assertEqual(model_context(context)["robot_demo"], DEMO)

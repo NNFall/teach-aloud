@@ -486,6 +486,12 @@ def _validate_context(context):
         raise APIError("The lesson context is invalid.") from None
 
 
+def _validate_image(image):
+    if image is not None and (not isinstance(image, bytes) or len(image) > MAX_IMAGE_BYTES
+                              or not image.startswith(b"\x89PNG\r\n\x1a\n")):
+        raise APIError("The lesson slide image must be PNG.")
+
+
 class LiveVoice:
     """Keep a single manual Realtime turn open while the teacher records."""
 
@@ -539,24 +545,25 @@ class LiveVoice:
             self.close()
             raise
 
-    def finish(self, context):
+    def finish(self, context, image=None):
         audio = self._pcm
         if audio is None:
             raise APIError("The live voice session is closed or already committed.")
         self._pcm = None
         try:
             _validate_context(context)
+            _validate_image(image)
             if len(audio) < MIN_LIVE_PCM_BYTES or not any(audio):
                 result = _fallback(context), "", True
             else:
-                result = self._finish(context, bytes(audio))
+                result = self._finish(context, bytes(audio), image)
             self._connection.get()
             self._on_success()
             return result
         finally:
             self.close()
 
-    def _finish(self, context, pcm):
+    def _finish(self, context, pcm, image):
         started = time.monotonic()
         deadline = started + min(self._timeout, MAX_VOICE_SECONDS)
 
@@ -572,7 +579,7 @@ class LiveVoice:
                     else:
                         stream = self._open(seconds)
                         _send_pcm(stream, pcm)
-                    _send_context(stream, context)
+                    _send_context(stream, context, image)
                     result = _commit_voice(stream, eager=True)
                     self._connection.get()
                     return result
@@ -592,9 +599,7 @@ def coordinate_voice(key, wav_bytes, context, image=None,
                      model="gpt-realtime-2.1-mini", timeout=24):
     _validate_voice_config(key, model, timeout)
     _validate_context(context)
-    if image is not None and (not isinstance(image, bytes) or len(image) > MAX_IMAGE_BYTES
-                              or not image.startswith(b"\x89PNG\r\n\x1a\n")):
-        raise APIError("The lesson slide image must be PNG.")
+    _validate_image(image)
     started = time.monotonic()
     deadline = started + min(timeout, MAX_VOICE_SECONDS / 2) * 2
     pcm = _pcm_24k(wav_bytes)

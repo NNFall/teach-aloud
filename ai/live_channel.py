@@ -156,9 +156,10 @@ class Connection:
 
 
 class LiveLesson:
-    def __init__(self, server, send):
+    def __init__(self, server, send, read_png=None):
         self.server = server
         self.send = send
+        self.read_png = read_png
         self.recording = None
         self.speech = None
         self.size = 0
@@ -222,10 +223,17 @@ class LiveLesson:
         context = event.get("context")
         if not isinstance(context, dict) or len(json.dumps(context)) > 32768:
             raise InvalidTurn()
+        image = None
+        if "slide_image" in event:
+            slide = context.get("slide")
+            if self.read_png is None or not isinstance(slide, dict) or slide.get("active") is not True:
+                raise InvalidTurn()
+            image = self.read_png(event["slide_image"])
         started = time.monotonic()
         try:
             def complete(_):
-                return self.server.lesson.voice_result(self.recording.finish(context), context, None, started)
+                raw = self.recording.finish(context) if image is None else self.recording.finish(context, image)
+                return self.server.lesson.voice_result(raw, context, image, started)
             result = self.server.invoke(complete, event)
         finally:
             self._close_mic()
@@ -287,7 +295,7 @@ class LiveLesson:
             raise InvalidTurn()
 
 
-def serve(handler, request_error):
+def serve(handler, request_error, read_png=None):
     """The parent server already checked local origin and the session token."""
     handler.close_connection = True
     if not available(handler.server.api):
@@ -297,12 +305,18 @@ def serve(handler, request_error):
         handler._error(409, "Too many active voice connections.")
         return
     connection = Connection(handler)
-    lesson = LiveLesson(handler.server, connection.send)
+    # Keep the original ready payload for legacy clients and unmodified HTTP handlers.
+    if handler.headers.get_all("X-Teach-Aloud-Slide") != ["1"] or not callable(read_png):
+        read_png = None
+    lesson = LiveLesson(handler.server, connection.send, read_png)
     try:
         try:
             if not connection.upgrade():
                 return
-            connection.send({"type": "ready", "rate": RATE})
+            ready = {"type": "ready", "rate": RATE}
+            if read_png is not None:
+                ready["slide_image"] = True
+            connection.send(ready)
             handler.connection.settimeout(lesson.timeout())
             for event in connection.frames():
                 lesson.handle(event)

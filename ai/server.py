@@ -20,7 +20,7 @@ from dialogue import (ACTORS, QUESTION_INSTRUCTIONS, QUESTION_SCHEMA, SLIDE_INST
                       REPLY_INSTRUCTIONS, REPLY_SCHEMA, SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA,
                       actor_for_context, allowed_actions, current_pending, dialogue_repair_reason,
                       incomplete_utterance, model_context, one_phrase, safe_dialogue_fallback,
-                      pupil_question, repeat_question, turn_result, unrecognized_result)
+                      pupil_question, repeat_question, repeat_turn, turn_result, unrecognized_result)
 from openai_client import APIError, OpenAIClient
 
 
@@ -98,7 +98,7 @@ class Lesson:
 
     def _check_turn(self, data, transcript, context, image, started):
         response = turn_result(data, transcript, context)
-        if incomplete_utterance(transcript):
+        if "repeat_previous" in response or incomplete_utterance(transcript):
             return response
         reason = dialogue_repair_reason(data, response, context)
         if question := repeat_question(response, context, reason):
@@ -186,6 +186,8 @@ If you cannot identify a reference, ask a clarifying question with no actions.
             question = pupil_question(result.get("question"), context)
             return {"ok": True, "actor": actor_for_context(context), "actions": [],
                     "speech": question, "transcript": "", "uncertain": False}
+        if replay := repeat_turn(transcript, checked_context):
+            return replay
         if incomplete_utterance(transcript):
             return turn_result({}, transcript, checked_context)
         data = self.api.structured_response("pupil_turn", TURN_INSTRUCTIONS,
@@ -364,7 +366,7 @@ class LessonHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/health":
             self._reply(200, self.server.health())
         elif self.path == "/live":
-            live_channel.serve(self, RequestError)
+            live_channel.serve(self, RequestError, read_png)
         else:
             self._error(404, "Unknown endpoint.")
 
