@@ -6,7 +6,7 @@ import socket
 import threading
 import time
 
-from openai_client import APIError
+from openai_client import APIError, VOICES
 
 try:
     from websockets.datastructures import Headers
@@ -41,24 +41,29 @@ def available(api):
 
 
 class PreparedSpeech:
-    """One disposable, empty speech socket. Never shares teaching context."""
+    """One disposable speech socket. Never shares teaching context or text."""
 
-    def __init__(self, api):
+    def __init__(self, api, actor=None, speed=None):
         self._done = threading.Event()
         self._lock = threading.Lock()
         self._closed = False
         self._voice = None
         self._error = None
-        threading.Thread(target=self._prepare, args=(api,), daemon=True).start()
+        threading.Thread(target=self._prepare, args=(api, actor, speed), daemon=True).start()
 
-    def _prepare(self, api):
+    def _prepare(self, api, actor, speed):
         try:
             voice = api.prepare_live_speech()
             with self._lock:
-                if not self._closed:
-                    self._voice = voice
+                if self._closed:
+                    voice.close()
                     return
-            voice.close()
+                # Publish before the blocking acknowledgement so cancel can interrupt it.
+                self._voice = voice
+            configure = getattr(voice, "configure", None)
+            if (callable(configure) and isinstance(actor, str) and actor in VOICES
+                    and type(speed) in (float, int) and 0.25 <= speed <= 1.5):
+                configure(actor, speed)
         except APIError as error:
             self._error = error
         except Exception:
@@ -71,7 +76,11 @@ class PreparedSpeech:
             raise APIError("Speech preparation timed out.")
         if self._error:
             raise self._error
-        self._voice.speak(text, actor, speed, on_audio)
+        with self._lock:
+            voice = self._voice
+        if voice is None:
+            raise APIError("The live speech session is closed.")
+        voice.speak(text, actor, speed, on_audio)
 
     def close(self):
         with self._lock:
@@ -197,14 +206,14 @@ class LiveLesson:
             raise InvalidTurn()
         return min(remaining, 12)
 
-    def _begin(self):
+    def _begin(self, event):
         if self.recording is not None:
             raise InvalidTurn()
         self._close_speech()
         self._acquire()
         self.started = time.monotonic()
         self.size = 0
-        self.speech = PreparedSpeech(self.server.api)
+        self.speech = PreparedSpeech(self.server.api, event.get("actor"), event.get("speed"))
         self.recording = self.server.api.begin_live_voice()
 
     def _commit(self, event):
@@ -267,7 +276,7 @@ class LiveLesson:
         if kind == "ping":
             self.send({"type": "pong"})
         elif kind == "begin":
-            self._begin()
+            self._begin(event)
         elif kind == "cancel":
             self.close()
         elif kind == "commit":

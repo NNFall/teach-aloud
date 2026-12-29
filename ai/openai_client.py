@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -138,6 +139,7 @@ class _PreparedSpeech:
         self._key = key
         self._connection = _LiveConnection()
         self._setup_error = None
+        self._configured = None
         self._used = False
         started = time.monotonic()
         try:
@@ -153,6 +155,22 @@ class _PreparedSpeech:
 
     def _connect(self, timeout):
         return self._connection.open(lambda: RealtimeSocket(self._key, self._client.speech_model, timeout))
+
+    def configure(self, actor, speed):
+        """Only configure the empty session. Never send text or start a response."""
+        stream = self._connection.get()
+        if stream is None or self._used:
+            return
+        try:
+            with _speech_errors():
+                self._client._configure_speech_session(stream, actor, speed)
+            self._configured = (stream, actor, speed)
+        except APIError as error:
+            # An unacknowledged update must never be reused, even if a late
+            # session.updated arrives before the real speak request.
+            self._connection.disconnect()
+            if error.blocked:
+                raise
 
     def speak(self, text, actor, speed, on_audio=None):
         if self._used:
@@ -172,11 +190,14 @@ class _PreparedSpeech:
                     else:
                         # The peer waited idly while the teacher was recording.
                         stream.deadline = time.monotonic() + SPEECH_TIMEOUT
-                    result = self._client._speak_in_session(stream, text, actor, speed, emit)
+                    configured = self._configured == (stream, actor, speed)
+                    result = self._client._speak_in_session(stream, text, actor, speed, emit,
+                                                            configured=configured)
                     self._connection.get()
                     self._client.successes += 1
                     return result
                 finally:
+                    self._configured = None
                     self._connection.disconnect()
 
         try:
@@ -186,6 +207,7 @@ class _PreparedSpeech:
 
     def close(self):
         self._connection.close()
+        self._configured = None
         self._setup_error = None
 
 
@@ -344,7 +366,7 @@ class OpenAIClient:
                 self.successes += 1
                 return result
 
-    def _speak_in_session(self, stream, text, actor, speed, on_audio=None):
+    def _configure_speech_session(self, stream, actor, speed):
         stream.send({
             "type": "session.update",
             "session": {
@@ -360,9 +382,22 @@ class OpenAIClient:
         while True:
             event = stream.receive()
             if event["type"] == "error":
-                raise APIError("OpenAI rejected the speech session settings.")
+                code = (event.get("error") or {}).get("code")
+                blocked = code in ("invalid_api_key", "unsupported_country_region_territory",
+                                   "insufficient_quota", "rate_limit_exceeded", "permission_denied")
+                raise APIError("OpenAI rejected the speech session settings.", blocked=blocked)
             if event["type"] == "session.updated":
-                break
+                output = event.get("session", {}).get("audio", {}).get("output", {})
+                actual_speed = output.get("speed", speed)
+                if (output.get("voice", VOICES[actor]) != VOICES[actor]
+                        or type(actual_speed) not in (int, float)
+                        or not math.isclose(actual_speed, speed, abs_tol=0.00001)):
+                    raise APIError("OpenAI confirmed different speech settings.")
+                return
+
+    def _speak_in_session(self, stream, text, actor, speed, on_audio=None, *, configured=False):
+        if not configured:
+            self._configure_speech_session(stream, actor, speed)
         stream.send({
             "type": "conversation.item.create",
             "item": {"type": "message", "role": "user",

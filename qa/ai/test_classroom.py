@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ai"))
 
-from dialogue import addressed_pupil, model_context, one_phrase, turn_result
+from dialogue import addressed_pupil, model_context, one_phrase, pupil_question, turn_result
 from server import Lesson
 
 
@@ -201,6 +201,43 @@ class ClassroomTests(unittest.TestCase):
             result = Lesson(api).turn({"text": "Ask a question.", "context": context})
             self.assertEqual((result["speech"], result["actions"]), ("What color is the light?", []))
             self.assertEqual(api.calls[0][1]["scene"]["robot_demo"], DEMO)
+
+    def test_demo_q_does_not_hand_the_teachers_question_back_to_them(self):
+        run = {**DEMO, "route": "right", "turned": True, "at_finish": True,
+               "state": "finished", "motion": "stopped", "lamp": "red"}
+        for text in ("Leo, which way did the robot turn?", "Which way did it turn, Max?",
+                     "Max which way did the robot turn"):
+            history = [{"role": "teacher", "text": text}, pupil("It turned right.")]
+            context = classroom(robot_demo=run, request_kind="student_question", history=history)
+            for proposal in ("Which way did the robot turn?", "Where did it turn?", "Okay."):
+                api = FixtureAPI({"question": proposal})
+                result = Lesson(api).turn({"text": "Ask a question.", "context": context})
+                self.assertEqual((result["speech"], result["actions"]), ("What color is the light?", []))
+                self.assertEqual(len(api.calls), 1)
+
+    def test_demo_q_varies_topics_even_with_answers_between_questions(self):
+        history = []
+        context = classroom(robot_demo=DEMO, history=history)
+        expected = ["How fast is the robot moving?", "What color is the light?",
+                    "What are the two wheels for?", "What does the battery do?",
+                    "Which circle will it reach?"]
+        for question in expected:
+            self.assertEqual(pupil_question("How does the robot fly?", context), question)
+            history.extend([pupil(question, mode="question"), {"role": "teacher", "text": "I see."}])
+        self.assertEqual(len(model_context(context)["history"]), 4)
+
+    def test_demo_q_uses_verified_premises_and_never_suggests_the_answer(self):
+        straight = classroom(robot_demo={**DEMO, "state": "finished", "route": "straight",
+                                         "at_finish": True, "motion": "stopped", "lamp": "red"})
+        for proposal, expected in (("Did it turn left?", "Which way did the robot go?"),
+                                   ("Was the light red?", "What color is the light?"),
+                                   ("Did the robot reach blue?", "Which circle did it reach?"),
+                                   ("Do the wheels help it move?", "What are the two wheels for?")):
+            self.assertEqual(pupil_question(proposal, straight), expected)
+        no_power = classroom(robot_demo={**DEMO, "state": "ready", "motion": "stopped",
+                                         "lamp": "off", "battery_installed": False})
+        self.assertEqual(pupil_question("Is the battery missing?", no_power), "What does it need to start?")
+        self.assertEqual(pupil_question("Is the lamp green?", no_power), "Is the light on?")
 
 
 if __name__ == "__main__":
