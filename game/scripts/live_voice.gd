@@ -2,7 +2,8 @@ extends RefCounted
 
 const RATE := 24000
 const PACKET_BYTES := 3840
-const MAX_COMMIT_BYTES := 128 * 1024
+const DEFAULT_COMMIT_BYTES := 128 * 1024
+const MAX_COMMIT_BYTES := 1024 * 1024
 const HANDSHAKE_MS := 5000
 const PING_MS := 20000
 const PONG_MS := 10000
@@ -10,12 +11,14 @@ const PONG_MS := 10000
 var _peer: WebSocketPeer
 var _ready := false
 var _slide_image := false
+var _slide_commit_bytes := DEFAULT_COMMIT_BYTES
 var _ready_deadline := 0
 var _ping_at := 0
 var _pong_deadline := 0
 
 
 func open(base_url: String, headers: PackedStringArray) -> bool:
+	close()
 	var endpoint := ""
 	var tls: TLSOptions
 	# The caller has validated the configured origin. Preserve any proxy path.
@@ -31,7 +34,8 @@ func open(base_url: String, headers: PackedStringArray) -> bool:
 	requested.append("X-Teach-Aloud-Slide: 1")
 	_peer.handshake_headers = requested
 	_peer.inbound_buffer_size = 1048576
-	_peer.outbound_buffer_size = MAX_COMMIT_BYTES + 32 * 1024
+	# Leave room for the last PCM packets and framing ahead of the commit.
+	_peer.outbound_buffer_size = MAX_COMMIT_BYTES + 128 * 1024
 	if _peer.connect_to_url(endpoint, tls) != OK:
 		close()
 		return false
@@ -62,6 +66,9 @@ func poll(keepalive: bool) -> Array[Dictionary]:
 				_ready = true
 				var slides: Variant = event.get("slide_image", false)
 				_slide_image = slides is bool and slides
+				var limit: Variant = event.get("max_slide_commit_bytes")
+				if _slide_image and (limit is int or limit is float) and limit > 0 and limit <= MAX_COMMIT_BYTES and limit == int(limit):
+					_slide_commit_bytes = int(limit)
 				_ping_at = now + PING_MS
 				_peer.handshake_headers = PackedStringArray()
 			"pong":
@@ -90,10 +97,10 @@ func is_ready() -> bool:
 
 
 func can_send_slide(commit: Dictionary) -> bool:
-	if not _slide_image or str(commit.slide_image).length() > MAX_COMMIT_BYTES:
+	if not _slide_image or str(commit.slide_image).length() > _slide_commit_bytes:
 		return false
 	# The limit covers the complete UTF-8 message, not just the base64 data.
-	return JSON.stringify(commit).to_utf8_buffer().size() <= MAX_COMMIT_BYTES
+	return JSON.stringify(commit).to_utf8_buffer().size() <= _slide_commit_bytes
 
 
 func is_opening_or_open() -> bool:
@@ -114,4 +121,5 @@ func close() -> void:
 		_peer = null
 	_ready = false
 	_slide_image = false
+	_slide_commit_bytes = DEFAULT_COMMIT_BYTES
 	_pong_deadline = 0

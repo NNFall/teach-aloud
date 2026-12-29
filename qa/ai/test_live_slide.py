@@ -52,6 +52,7 @@ class TestLiveSlide(unittest.TestCase):
         if opt_in:
             headers["X-Teach-Aloud-Slide"] = "1"
             expected["slide_image"] = True
+            expected["max_slide_commit_bytes"] = 1024 * 1024
         ws = self.enterContext(connect(self.url, additional_headers=headers, proxy=None, open_timeout=2))
         self.assertEqual(json.loads(ws.recv(timeout=2)), expected)
         return ws
@@ -82,6 +83,17 @@ class TestLiveSlide(unittest.TestCase):
         self.assertEqual(self.commit(self.open(), slide_image=self.encoded), "turn")
         self.assertEqual(images(first), ["data:image/png;base64," + self.encoded])
         self.assertEqual(images(self.socket), images(first))
+
+    def test_large_imported_slide_arrives_in_one_commit(self):
+        # The simulated provider checks transport and header validation only.
+        encoded = base64.b64encode(self.png + bytes(450000)).decode("ascii")
+        self.assertEqual(self.commit(self.open(), slide_image=encoded), "turn")
+        self.assertEqual(images(self.socket), ["data:image/png;base64," + encoded])
+        self.assertEqual(sent_types(self.socket).count("input_audio_buffer.commit"), 1)
+
+    def test_large_frame_allowance_is_only_for_an_image(self):
+        self.assertEqual(self.commit(self.open(), slide_image=self.encoded, extra="a" * 140000), "error")
+        self.assertNotIn("input_audio_buffer.commit", sent_types(self.socket))
 
     def test_unnegotiated_image_cannot_enter_the_session(self):
         self.assertEqual(self.commit(self.open(False), slide_image=self.encoded), "error")

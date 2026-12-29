@@ -25,6 +25,7 @@ MAX_BYTES = 30 * RATE * 2
 MAX_IDLE = 50
 MAX_RECORD = 36
 MAX_MESSAGE = 128 * 1024
+MAX_SLIDE_COMMIT = 1024 * 1024
 
 
 class InvalidTurn(Exception):
@@ -93,9 +94,11 @@ class PreparedSpeech:
 class Connection:
     """Feed the authenticated HTTP upgrade to websockets' Sans-I/O protocol."""
 
-    def __init__(self, handler):
+    def __init__(self, handler, *, slides=False):
         self.handler = handler
-        self.protocol = ServerProtocol(max_size=MAX_MESSAGE, origins=[None])
+        self.slides = slides
+        limit = MAX_SLIDE_COMMIT if slides else MAX_MESSAGE
+        self.protocol = ServerProtocol(max_size=limit, origins=[None])
 
     def flush(self):
         for chunk in self.protocol.data_to_send():
@@ -147,6 +150,13 @@ class Connection:
                         raise InvalidTurn() from None
                     if not isinstance(event, dict):
                         raise InvalidTurn()
+                    # Only a negotiated slide attachment increases the budget.
+                    # Ordinary commands and the 32 KiB context stay bounded.
+                    if len(frame.data) > MAX_MESSAGE:
+                        image = event.get("slide_image")
+                        if (not self.slides or event.get("type") != "commit"
+                                or not isinstance(image, str) or len(frame.data) - len(image) > MAX_MESSAGE):
+                            raise InvalidTurn()
                     yield event
 
     def close(self):
@@ -304,10 +314,10 @@ def serve(handler, request_error, read_png=None):
     if not handler.server.live_slots.acquire(blocking=False):
         handler._error(409, "Too many active voice connections.")
         return
-    connection = Connection(handler)
     # Keep the original ready payload for legacy clients and unmodified HTTP handlers.
     if handler.headers.get_all("X-Teach-Aloud-Slide") != ["1"] or not callable(read_png):
         read_png = None
+    connection = Connection(handler, slides=read_png is not None)
     lesson = LiveLesson(handler.server, connection.send, read_png)
     try:
         try:
@@ -316,6 +326,7 @@ def serve(handler, request_error, read_png=None):
             ready = {"type": "ready", "rate": RATE}
             if read_png is not None:
                 ready["slide_image"] = True
+                ready["max_slide_commit_bytes"] = MAX_SLIDE_COMMIT
             connection.send(ready)
             handler.connection.settimeout(lesson.timeout())
             for event in connection.frames():

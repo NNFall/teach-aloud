@@ -61,4 +61,4 @@ interruptions separately.
 These checks do not establish remote service availability, recognition
 quality, microphone noise tolerance, real device latency or naturalness
 of either pupil's voice. See the [backend protocol](../ai/README.md)
-and [game contract](../docs/CONTRACT.md).
+and [classroom controls](../docs/ru.md).

@@ -55,7 +55,7 @@ Without the optional `websockets` dependency, the client uses HTTP.
 | Live decision | 6 s setup, 3 s append, 9 s first decision. Up to 24 s for both decision attempts after recording, before any dialogue repair. |
 | Speech | 6 s setup, up to 8 s waiting on preparation, 17 s per synthesis attempt. A retry is possible only before the server emits audio. |
 | Client request deadlines | 5 s health, 65 s turn, 45 s speech or slide, 40 s coach, 36 s automatic line check. These are per request, not end-to-end promises. |
-| Message sizes | 128 KiB per live message including context and base64. 8 MiB per HTTP body. Serialized context up to 32 KiB. Typed input up to 1,000 characters. |
+| Message sizes | 128 KiB per ordinary live message. With slide support, `ready.max_slide_commit_bytes` raises the whole image commit limit to 1 MiB including context and base64. Without this field, clients keep the 128 KiB limit. 8 MiB per HTTP body. Serialized context up to 32 KiB. Typed input up to 1,000 characters. |
 | PNG | Base64, at most 3 MiB decoded. Server checks the PNG signature, IHDR and dimensions up to 8,192 per side. |
 
 An older server, a large slide or an unavailable live path uses `POST /turn`
@@ -102,7 +102,9 @@ failure stops further provider calls until the operator restarts the backend.
   no actions. Uncertain or unfinished voice turns do not count as attempts
   for scoring. A literal repeat of the last matching pupil line returns no
   actions. Typed repeat requests can bypass generation. Voice still needs
-  recognition. See the [game contract](../docs/CONTRACT.md) for replay rules.
+  recognition. The client can play the original clip if the pupil, line and speed
+  match. It may also reuse one complete “Okay.” recording per pupil at the
+  same speed. [Voice and replay checks](../tests/VOICE.md).
 - An active slide can supply metadata without a picture. The client attaches
   a PNG on a marked enlarged slide for voice, on a marked or explicitly
   referenced active slide for text, and on a teacher-requested slide question

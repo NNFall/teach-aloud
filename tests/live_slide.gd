@@ -16,6 +16,7 @@ class Fixture extends Node:
 	var listener := TCPServer.new()
 	var peer: WebSocketPeer
 	var advertised: Variant = true
+	var commit_limit: Variant = null
 	var announced := false
 	var commits: Array[Dictionary] = []
 	var cancels := 0
@@ -24,7 +25,7 @@ class Fixture extends Node:
 	func _process(_delta: float) -> void:
 		if listener.is_connection_available():
 			peer = WebSocketPeer.new()
-			peer.inbound_buffer_size = 192 * 1024
+			peer.inbound_buffer_size = 1152 * 1024
 			peer.accept_stream(listener.take_connection())
 			announced = false
 		if peer == null:
@@ -36,6 +37,8 @@ class Fixture extends Node:
 			var ready := {"type": "ready", "rate": 24000}
 			if advertised != null:
 				ready["slide_image"] = advertised
+			if commit_limit != null:
+				ready["max_slide_commit_bytes"] = commit_limit
 			peer.send_text(JSON.stringify(ready))
 			announced = true
 		while peer.get_available_packet_count() > 0:
@@ -134,6 +137,8 @@ func _test_turns() -> void:
 	_turn(image, scene)
 	_check(await _until(func() -> bool: return voice.posts.size() == 3) and voice.posts[2].slide_image == image and Marshalls.base64_to_raw(voice.posts[2].audio).slice(44) == pcm, "post-commit disconnect recovers the original PCM and slide together")
 	_check(voice._live_commit.is_empty(), "fallback releases the live message")
+	server.drop_commit = false
+	server.commit_limit = 1048576
 	for flag: Variant in [null, "true", false]:
 		server.advertised = flag
 		voice._retire_live()
@@ -146,6 +151,26 @@ func _test_turns() -> void:
 	voice._retire_live()
 	voice._live_retry_at = 0
 	_check(await _until(voice.is_live_ready), "a compatible client reconnects")
+	var picture := _image(382)
+	_check(picture.length() > 500000 and picture.length() < 1048576, "slide resembles a large embedded PPTX picture")
+	var posts_before := voice.posts.size()
+	_turn(picture, scene)
+	_check(await _until(func() -> bool: return not voice.busy) and server.commits.size() == 4 and server.commits.back().slide_image == picture and voice.posts.size() == posts_before, "a negotiated 1 MiB commit carries the complete PNG over WebSocket")
+	var exact := {"type": "commit", "context": scene, "slide_image": picture, "pad": ""}
+	exact.pad = "a".repeat(1048576 - JSON.stringify(exact).to_utf8_buffer().size())
+	_check(voice._live.can_send_slide(exact), "the negotiated limit is inclusive")
+	exact.pad += "я"
+	_check(not voice._live.can_send_slide(exact), "the full encoded message must fit within 1 MiB")
+	for limit: Variant in [null, "1048576", true, 0, -1, 1048575.5, 1048577]:
+		server.commit_limit = limit
+		voice._retire_live()
+		voice._live_retry_at = 0
+		if not await _until(voice.is_live_ready):
+			_check(false, "legacy limit reconnect")
+			return
+		_check(voice._live.can_send_slide({"slide_image": image}) and not voice._live.can_send_slide({"slide_image": large}), "missing or invalid limit restores 128 KiB on reconnect (%s)" % str(limit))
+	_turn(picture, scene)
+	_check(voice.posts.size() == posts_before + 1 and voice.posts.back().slide_image == picture, "fallback keeps the full PNG after reconnect")
 	var before := voice.posts.size()
 	_turn(image, scene)
 	voice.cancel_service_requests()
