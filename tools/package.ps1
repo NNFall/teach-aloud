@@ -139,9 +139,9 @@ $requiredSources = @(
 )
 $packageSources = [System.Collections.Generic.List[string]]::new()
 $packageSources.AddRange([string[]]$requiredSources)
-$classroomImage = 'docs/images/classroom.png'
-if (Test-Path -LiteralPath (Join-Path $repoRoot $classroomImage) -PathType Leaf) {
-    $packageSources.Add($classroomImage)
+# Include all illustrations referenced by the two guides for offline reading.
+foreach ($imageName in @('classroom','course-map','entrance','pupil','robot-lab','rover','slide-pointer')) {
+    $packageSources.Add("docs/images/$imageName.png")
 }
 $startSourcePath = Join-Path $repoRoot 'docs/START-RU.txt'
 if (-not (Test-Path -LiteralPath $startSourcePath -PathType Leaf)) {
