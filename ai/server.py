@@ -20,7 +20,7 @@ from dialogue import (ACTORS, QUESTION_INSTRUCTIONS, QUESTION_SCHEMA, SLIDE_INST
                       REPLY_INSTRUCTIONS, REPLY_SCHEMA, SLIDE_SCHEMA, TURN_INSTRUCTIONS, TURN_SCHEMA,
                       actor_for_context, allowed_actions, current_pending, dialogue_repair_reason,
                       incomplete_utterance, model_context, one_phrase, safe_dialogue_fallback,
-                      repeat_question, turn_result, unrecognized_result)
+                      pupil_question, repeat_question, turn_result, unrecognized_result)
 from openai_client import APIError, OpenAIClient
 
 
@@ -183,9 +183,7 @@ If you cannot identify a reference, ask a clarifying question with no actions.
             # Q is a UI operation, not a teacher sentence that can be answered "Okay".
             result = self.api.structured_response("student_question", QUESTION_INSTRUCTIONS,
                                                   QUESTION_SCHEMA, model_input, image)
-            question = one_phrase(result.get("question"), "")
-            if not question.endswith("?") or len(question.split()) < 2:
-                question = "What are we building today?"
+            question = pupil_question(result.get("question"), context)
             return {"ok": True, "actor": actor_for_context(context), "actions": [],
                     "speech": question, "transcript": "", "uncertain": False}
         if incomplete_utterance(transcript):
