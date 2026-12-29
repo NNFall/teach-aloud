@@ -1,15 +1,19 @@
 # Original 3D models
 
 This folder contains the editable Blender sources for Teach Aloud. The classroom
-is self-contained: its three presentation images are packed into the `.blend`,
-and the appended models do not require external Blender libraries. Distances
-are in metres; Blender uses Z-up and the exported GLB files use glTF Y-up.
+includes a set of presentation images packed into the `.blend`. The current
+game renders its own diagrams from `game/assets/slides/rover_diagrams.gd`.
+The appended models need no external Blender libraries. Dimensions are in
+metres. Blender uses Z-up and the exported GLB files use glTF Y-up.
 
 | Source | Contents |
 | --- | --- |
 | `Classroom.blend` | Classroom, furniture, props, staged characters, printer and equipment shelf. |
 | `Leo.blend` | Leo's editable base and the shared student proportions and hand geometry. |
-| `max_character.py` | Max's original head, hair, glasses, jacket, trousers and sneakers. |
+| `kid_portraits.py` | Heads, hair, glasses and independent facial controls for both students. |
+| `kid_geometry.py` | Hands, limbs and shoes shared by both student rigs. |
+| `leo_character.py`, `max_character.py` | Leo's hoodie and Max's jacket, student-specific clothing and details. |
+| `generate_rover.py` | Two-wheel classroom rover with rotatable wheels, head and a separate lamp. |
 | `Cube.blend` | Puzzle cube, with individually transformable pieces. |
 | `Printer.blend` | Standalone open-frame 3D printer. |
 | `Kits.blend` | Standalone robotics equipment shelf. |
@@ -49,6 +53,22 @@ separator to choose a different `.blend` file. For example:
 ```sh
 blender --factory-startup --background --disable-autoexec --python-exit-code 1 --python models/original/export_cube.py -- --output build/model_sources --source models/original/Cube.blend
 ```
+
+## Robot experiment
+
+Run the following command at the repository root to regenerate `build/model_sources/rover.glb`.
+
+```sh
+blender --factory-startup --background --disable-autoexec --python-exit-code 1 --python models/original/generate_rover.py
+```
+
+The game loads the reviewed copy in `game/assets/bench/`. The origin is at the
+mat under the axle. Each wheel has a 36 mm radius and its centre is 71.5 mm
+from the rover centreline. The wheels rotate around local X. The robot faces
+−Z after export. `robot_table.gd` constructs the table, mat, cells and controls
+at runtime from the `robot_lab` collider exported by `export_room.py`.
+Use `-- --layout-only` with that exporter to check the table footprint without
+regenerating the room meshes.
 
 ## Regenerate individual source models
 
